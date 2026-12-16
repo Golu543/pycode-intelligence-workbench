@@ -2412,3 +2412,78 @@ def main(arr):
     res = analyzer.analyze(tree)
     assert res.call_graph_complete is True
     assert res.analysis_status == "COMPLETE"
+
+
+@pytest.mark.parametrize(("expression", "consumption", "expected"), [
+    ("enumerate(values(n))", "deferred", "O(1)"),
+    ("zip(values(n), range(n))", "deferred", "O(1)"),
+    ("iter(values(n))", "deferred", "O(1)"),
+    ("next(values(n))", "one", "O(1)"),
+    ("next(iter(values(n)))", "one", "O(1)"),
+    ("list(enumerate(values(n)))", "full", "O(n)"),
+    ("(x for x in values(n))", "deferred", "O(1)"),
+    ("[x for x in values(n)]", "full", "O(n)"),
+    ("any(x for x in values(n))", "full", "O(n)"),
+    ("sorted(values(n))", "full", "O(n log n)"),
+] + [(f"{name}(values(n))", "full", "O(n)") for name in (
+    "list", "set", "tuple", "sum", "min", "max", "all", "any"
+)])
+def test_generator_consumer_cost(analyzer, expression, consumption, expected):
+    tree = ast.parse(f"""
+def values(n):
+    for i in range(n):
+        yield i
+
+def run(n):
+    return {expression}
+""")
+    result = analyzer.analyze(tree)
+    run = next(item for item in result.function_analyses if item["name"] == "run")
+    assert run["time_complexity"] == expected
+    site = next(site for site in result.call_graph["call_sites"] if site["callee_name"] == "values")
+    assert site["generator_consumption"] == consumption
+    assert site["is_consumed_generator"] == (consumption in ("one", "full"))
+
+
+def test_next_with_unproven_cost_before_first_yield_is_partial(analyzer):
+    result = analyzer.analyze(ast.parse("""
+def values(n):
+    for i in range(n):
+        if i == n - 1:
+            yield i
+
+def run(n):
+    return next(values(n))
+"""))
+    run = next(item for item in result.function_analyses if item["name"] == "run")
+    assert run["time_complexity"].startswith("Unknown")
+    assert run["analysis_status"] == "PARTIAL"
+    assert any("before the first yield" in item["reason"] for item in run["unresolved_costs"])
+
+
+def test_shadowed_consumer_is_not_assumed_to_drain_generator(analyzer):
+    result = analyzer.analyze(ast.parse("""
+def values(n):
+    for i in range(n):
+        yield i
+
+def run(n, list):
+    return list(values(n))
+"""))
+    site = next(site for site in result.call_graph["call_sites"] if site["callee_name"] == "values")
+    assert site["generator_consumption"] == "unknown"
+    assert site["is_consumed_generator"] is False
+
+
+def test_lazy_generator_expression_defers_element_calls(analyzer):
+    result = analyzer.analyze(ast.parse("""
+def expensive(n):
+    for i in range(n):
+        pass
+    return n
+
+def run(n):
+    return (expensive(n) for _ in range(n))
+"""))
+    run = next(item for item in result.function_analyses if item["name"] == "run")
+    assert run["time_complexity"] == "O(1)"

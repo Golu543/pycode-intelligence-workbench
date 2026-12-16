@@ -40,6 +40,7 @@ class CallSite:
         is_consumed_generator: bool = False,
         is_builtin: bool = False,
         is_in_async_loop: bool = False,
+        generator_consumption: str = "deferred",
     ):
         self.caller_id = caller_id
         self.callee_id = callee_id
@@ -56,6 +57,7 @@ class CallSite:
         self.call_node = call_node
         self.is_awaited = is_awaited
         self.is_consumed_generator = is_consumed_generator
+        self.generator_consumption = generator_consumption
         self.is_builtin = is_builtin
         self.is_in_async_loop = is_in_async_loop
 
@@ -74,6 +76,7 @@ class CallSite:
             "arg_classifications": self.arg_classifications,
             "is_awaited": self.is_awaited,
             "is_consumed_generator": self.is_consumed_generator,
+            "generator_consumption": self.generator_consumption,
             "is_builtin": self.is_builtin,
             "is_in_async_loop": self.is_in_async_loop,
         }
@@ -208,7 +211,12 @@ class CallGraph:
                         loop_stack.pop()
 
             def visit_GeneratorExp(self, node: ast.GeneratorExp):
-                self._visit_comprehension_construct(node.generators, [node.elt])
+                if any(gen.is_async for gen in node.generators) or self._generator_consumption(node) == "full":
+                    self._visit_comprehension_construct(node.generators, [node.elt])
+                else:
+                    # Creating a generator expression evaluates its outer iterable,
+                    # while filters, later clauses and its element stay deferred.
+                    self.visit(node.generators[0].iter)
 
             def visit_ListComp(self, node: ast.ListComp):
                 self._visit_comprehension_construct(node.generators, [node.elt])
@@ -324,6 +332,50 @@ class CallGraph:
                     return
                 self.generic_visit(node)
 
+            def _generator_consumption(self, node: ast.AST) -> str:
+                """Follow direct iterator arguments without assuming consumption by dynamic calls."""
+                current = node
+                for parent in reversed(parent_stack[:-1]):
+                    if isinstance(parent, (ast.For, ast.AsyncFor)) and parent.iter is current:
+                        return "full"
+                    if isinstance(parent, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+                        if any(gen.iter is current for gen in parent.generators):
+                            if not isinstance(parent, ast.GeneratorExp):
+                                return "full"
+                            current = parent
+                            continue
+                    if isinstance(parent, ast.Call) and current in parent.args:
+                        _, reason = self.outer.index.resolve_call(caller_id, parent)
+                        if not reason or not reason.startswith("builtin:"):
+                            return "unknown"
+                        name = reason.removeprefix("builtin:")
+                        scope = caller_info
+                        while scope is not None:
+                            if name in scope.local_variables:
+                                return "unknown"
+                            scope = self.outer.index.functions.get(scope.parent_scope_id)
+                        module = self.outer.index.module_func
+                        if module is not None and name in module.local_variables:
+                            return "unknown"
+                        if name == "zip" or (
+                            parent.args[0] is current
+                            and (name == "enumerate" or (name in ("iter", "aiter") and len(parent.args) == 1))
+                        ):
+                            current = parent
+                            continue
+                        if parent.args[0] is current:
+                            if name in ("next", "anext"):
+                                return "one"
+                            if name in ("min", "max") and len(parent.args) != 1:
+                                return "deferred"
+                            if name in ("list", "set", "tuple", "sum", "sorted", "min", "max", "all", "any"):
+                                return "full"
+                        return "unknown"
+                    if isinstance(parent, (ast.keyword, ast.Starred)):
+                        return "unknown"
+                    return "deferred"
+                return "deferred"
+
             def visit_Call(self, node: ast.Call):
                 immediate_lambdas.update(id(lam) for lam in _immediately_invoked_lambdas(node))
                 callee_info, unresolved_reason = self.outer.index.resolve_call(caller_id, node)
@@ -395,26 +447,9 @@ class CallGraph:
                 if len(parent_stack) >= 2 and isinstance(parent_stack[-2], ast.Await):
                     is_awaited = True
 
-                # Check if generator is consumed
-                is_consumed = False
-                if len(parent_stack) >= 2:
-                    direct_p = parent_stack[-2]
-                    if isinstance(direct_p, (ast.For, ast.AsyncFor)) and direct_p.iter is node:
-                        is_consumed = True
-                    elif isinstance(direct_p, ast.Call) and isinstance(direct_p.func, ast.Name):
-                        if direct_p.func.id in ("list", "set", "tuple", "sum", "iter", "next", "anext", "sorted", "enumerate", "zip"):
-                            is_consumed = True
-                    elif isinstance(direct_p, (ast.ListComp, ast.SetComp, ast.DictComp)):
-                        # ast.comprehension nodes are never pushed onto parent_stack
-                        # (_visit_comprehension_construct visits gen.iter directly), so
-                        # the owning comprehension expression is the direct parent.
-                        # List/set/dict comprehensions (sync or async) drain their
-                        # iterables eagerly. A generator expression is lazy and does
-                        # not advance its iterable, so it is deliberately excluded.
-                        if any(gen.iter is node for gen in direct_p.generators):
-                            is_consumed = True
-
+                consumption = self._generator_consumption(node)
                 is_super_call = self.outer.index.is_canonical_builtin_super_call(caller_id, node)
+
                 is_builtin = bool(
                     (unresolved_reason and unresolved_reason.startswith("builtin:"))
                     or (
@@ -441,7 +476,8 @@ class CallGraph:
                         is_resolved=True,
                         call_node=node,
                         is_awaited=is_awaited,
-                        is_consumed_generator=is_consumed,
+                        is_consumed_generator=consumption in ("one", "full"),
+                        generator_consumption=consumption,
                         is_builtin=False,
                         is_in_async_loop=is_in_async_loop,
                     )
@@ -465,7 +501,8 @@ class CallGraph:
                         unresolved_reason=unresolved_reason,
                         call_node=node,
                         is_awaited=is_awaited,
-                        is_consumed_generator=is_consumed,
+                        is_consumed_generator=consumption in ("one", "full"),
+                        generator_consumption=consumption,
                         is_builtin=is_builtin,
                         is_in_async_loop=is_in_async_loop,
                     )

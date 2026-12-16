@@ -379,6 +379,22 @@ export interface HistoryItem {
   created_at: string;
 }
 
+export interface HistoryFilters {
+  q?: string;
+  start_date?: string;
+  end_date?: string;
+  time_complexity?: string;
+  space_complexity?: string;
+  confidence?: string;
+  analysis_status?: string;
+  project_id?: string;
+}
+
+export interface HistoryPage {
+  items: HistoryItem[];
+  next_cursor: string | null;
+}
+
 /**
  * Outcome of `DELETE /api/history/{submission_id}`.
  * - `"deleted"`: the backend removed the record (HTTP 204).
@@ -481,4 +497,3 @@ export interface HistoryComparisonResponse {
   project_metrics?: Record<string, MetricDiff<number>> | null;
   disclaimer: string;
 }
-

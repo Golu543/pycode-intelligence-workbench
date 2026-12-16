@@ -1,6 +1,7 @@
 import {
   AnalyzeResponse,
-  HistoryItem,
+  HistoryFilters,
+  HistoryPage,
   HistoryDetail,
   HistoryComparisonResponse,
   HistoryDeleteOutcome,
@@ -52,8 +53,25 @@ export async function analyzeCode(code: string, title?: string): Promise<Analyze
   return response.json();
 }
 
-export async function getHistory(): Promise<HistoryItem[]> {
-  const response = await fetch(`${API_BASE}/history`, {
+export async function getHistory(
+  filters: HistoryFilters = {},
+  cursor: string | null = null,
+  limit = 20
+): Promise<HistoryPage> {
+  const params = new URLSearchParams();
+  params.set("limit", String(limit));
+
+  for (const [key, value] of Object.entries(filters)) {
+    if (typeof value === "string" && value.trim()) {
+      params.set(key, value.trim());
+    }
+  }
+
+  if (cursor) {
+    params.set("cursor", cursor);
+  }
+
+  const response = await fetch(`${API_BASE}/history?${params.toString()}`, {
     method: "GET",
     headers: await jsonHeaders(),
   });
@@ -63,7 +81,8 @@ export async function getHistory(): Promise<HistoryItem[]> {
   }
 
   if (!response.ok) {
-    throw new Error(`Failed to load history: ${response.status}`);
+    const errorData = await response.json().catch(() => ({ detail: null }));
+    throw new Error(errorData.detail || `Failed to load history: ${response.status}`);
   }
 
   return response.json();

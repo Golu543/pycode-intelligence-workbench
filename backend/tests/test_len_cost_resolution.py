@@ -2593,7 +2593,8 @@ def test_analysis_never_executes_the_length_method(tmp_path, monkeypatch, analyz
     """Resolving a custom __len__ reads its indexed cost, never calls it."""
     marker = tmp_path / "issue-125-marker"
     source = SIDE_EFFECTING_LENGTH.replace(
-        "/tmp/pycode-issue-125-must-not-exist", str(marker)
+        "/tmp/pycode-issue-125-must-not-exist",
+        str(marker).replace("\\", "\\\\"),
     )
     monkeypatch.delenv("PYCODE_ISSUE_125", raising=False)
 

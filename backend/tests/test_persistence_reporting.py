@@ -109,7 +109,7 @@ def test_service_commit_failure_rolls_back_submission(db_session: Session, caplo
 def test_api_analyze_reports_persistence_failure_without_creating_history(client: TestClient):
     history_before = client.get("/api/history")
     assert history_before.status_code == 200
-    before_ids = {item["submission_id"] for item in history_before.json()}
+    before_ids = {item["submission_id"] for item in history_before.json()["items"]}
 
     with patch.object(Session, "commit", side_effect=SQLAlchemyError("db_commit_boom")):
         response = client.post(
@@ -128,7 +128,7 @@ def test_api_analyze_reports_persistence_failure_without_creating_history(client
 
     history_after = client.get("/api/history")
     assert history_after.status_code == 200
-    after_ids = {item["submission_id"] for item in history_after.json()}
+    after_ids = {item["submission_id"] for item in history_after.json()["items"]}
     assert after_ids == before_ids
 
 
@@ -148,7 +148,7 @@ def test_api_analyze_success_persists_and_returns_in_history(client: TestClient)
 
     history_response = client.get("/api/history")
     assert history_response.status_code == 200
-    history_items = history_response.json()
+    history_items = history_response.json()["items"]
     matching_items = [item for item in history_items if item["submission_id"] == submission_id]
     assert len(matching_items) == 1
     assert matching_items[0]["title"] == "API Saved Snippet"

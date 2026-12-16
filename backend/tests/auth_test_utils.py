@@ -98,4 +98,4 @@ def user_b_headers(oidc_config) -> dict[str, str]:
 def history_items(client: TestClient, headers: dict[str, str]) -> list:
     response = client.get("/api/history", headers=headers)
     assert response.status_code == 200, response.text
-    return response.json()
+    return response.json()["items"]

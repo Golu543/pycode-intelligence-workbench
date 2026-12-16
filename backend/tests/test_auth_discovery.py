@@ -471,4 +471,4 @@ def test_discovery_path_authenticates_user(client: TestClient, monkeypatch):
     response = client.get("/api/history", headers=bearer(make_token(sub="user-a")))
 
     assert response.status_code == 200
-    assert response.json() == []
+    assert response.json()["items"] == []

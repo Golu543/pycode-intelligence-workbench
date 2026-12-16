@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
-import { HistoryItem, HistoryComparisonResponse } from "@/types/analysis";
+import { HistoryItem, HistoryComparisonResponse, HistoryFilters } from "@/types/analysis";
 import { getHistory, compareHistory, deleteHistoryItem } from "@/lib/api";
 import {
   History,
@@ -34,6 +34,13 @@ export const HistoryDrawer: React.FC<HistoryDrawerProps> = ({
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  // History filters and cursor pagination
+  const [filterDraft, setFilterDraft] = useState<HistoryFilters>({});
+  const [activeFilters, setActiveFilters] = useState<HistoryFilters>({});
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
+  const [isLoadingMore, setIsLoadingMore] = useState(false);
+  const [loadMoreError, setLoadMoreError] = useState<string | null>(null);
+
   // Compare mode state
   const [isCompareMode, setIsCompareMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
@@ -61,17 +68,58 @@ export const HistoryDrawer: React.FC<HistoryDrawerProps> = ({
     setIsLoading(true);
     setError(null);
     setDeleteNotice(null);
+    setNextCursor(null);
+    setLoadMoreError(null);
     try {
-      const items = await getHistory();
-      setHistoryItems(items);
+      const page = await getHistory(activeFilters);
+      setHistoryItems(page.items);
+      setNextCursor(page.next_cursor);
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : "Failed to load history";
       setError(msg);
     } finally {
       setIsLoading(false);
     }
-  }, []);
+  }, [activeFilters]);
 
+  const loadMoreHistory = async () => {
+    if (!nextCursor || isLoadingMore) return;
+
+    setIsLoadingMore(true);
+    setLoadMoreError(null);
+
+    try {
+      const page = await getHistory(activeFilters, nextCursor);
+      setHistoryItems((current) => [...current, ...page.items]);
+      setNextCursor(page.next_cursor);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : "Failed to load more history";
+      setLoadMoreError(msg);
+    } finally {
+      setIsLoadingMore(false);
+    }
+  };
+
+  const updateFilter = (key: keyof HistoryFilters, value: string) => {
+    setFilterDraft((current) => {
+      const updated = { ...current };
+      if (value.trim()) {
+        updated[key] = value.trim();
+      } else {
+        delete updated[key];
+      }
+      return updated;
+    });
+  };
+
+  const applyFilters = () => {
+    setActiveFilters({ ...filterDraft });
+  };
+
+  const clearFilters = () => {
+    setFilterDraft({});
+    setActiveFilters({});
+  };
   useEffect(() => {
     if (!isOpen) return;
     const timer = setTimeout(() => {
@@ -260,6 +308,153 @@ export const HistoryDrawer: React.FC<HistoryDrawerProps> = ({
             )}
           </div>
 
+          {/* Search and filter controls */}
+          <form
+            onSubmit={(event) => {
+              event.preventDefault();
+              applyFilters();
+            }}
+            className="mt-3 p-3 rounded-lg border border-zinc-800 bg-zinc-950/60 space-y-3"
+            aria-label="Filter analysis history"
+          >
+            <div>
+              <label htmlFor="history-search" className="block text-xs text-zinc-400 mb-1">
+                Search title or code
+              </label>
+              <input
+                id="history-search"
+                type="search"
+                value={filterDraft.q ?? ""}
+                onChange={(event) => updateFilter("q", event.target.value)}
+                placeholder="Search history..."
+                className="w-full rounded-md bg-zinc-900 border border-zinc-700 px-2.5 py-2 text-xs text-zinc-200"
+              />
+            </div>
+
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <label htmlFor="history-start-date" className="block text-xs text-zinc-400 mb-1">
+                  Start date
+                </label>
+                <input
+                  id="history-start-date"
+                  type="date"
+                  value={filterDraft.start_date ?? ""}
+                  onChange={(event) => updateFilter("start_date", event.target.value)}
+                  className="w-full min-w-0 rounded-md bg-zinc-900 border border-zinc-700 px-2 py-2 text-xs text-zinc-200"
+                />
+              </div>
+              <div>
+                <label htmlFor="history-end-date" className="block text-xs text-zinc-400 mb-1">
+                  End date
+                </label>
+                <input
+                  id="history-end-date"
+                  type="date"
+                  value={filterDraft.end_date ?? ""}
+                  onChange={(event) => updateFilter("end_date", event.target.value)}
+                  className="w-full min-w-0 rounded-md bg-zinc-900 border border-zinc-700 px-2 py-2 text-xs text-zinc-200"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <label htmlFor="history-time-complexity" className="block text-xs text-zinc-400 mb-1">
+                  Time complexity
+                </label>
+                <input
+                  id="history-time-complexity"
+                  type="text"
+                  value={filterDraft.time_complexity ?? ""}
+                  onChange={(event) => updateFilter("time_complexity", event.target.value)}
+                  placeholder="e.g. O(n)"
+                  className="w-full rounded-md bg-zinc-900 border border-zinc-700 px-2 py-2 text-xs text-zinc-200"
+                />
+              </div>
+              <div>
+                <label htmlFor="history-space-complexity" className="block text-xs text-zinc-400 mb-1">
+                  Space complexity
+                </label>
+                <input
+                  id="history-space-complexity"
+                  type="text"
+                  value={filterDraft.space_complexity ?? ""}
+                  onChange={(event) => updateFilter("space_complexity", event.target.value)}
+                  placeholder="e.g. O(1)"
+                  className="w-full rounded-md bg-zinc-900 border border-zinc-700 px-2 py-2 text-xs text-zinc-200"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <label htmlFor="history-confidence" className="block text-xs text-zinc-400 mb-1">
+                  Confidence
+                </label>
+                <select
+                  id="history-confidence"
+                  value={filterDraft.confidence ?? ""}
+                  onChange={(event) => updateFilter("confidence", event.target.value)}
+                  className="w-full rounded-md bg-zinc-900 border border-zinc-700 px-2 py-2 text-xs text-zinc-200"
+                >
+                  <option value="">All confidence</option>
+                  <option value="HIGH">High</option>
+                  <option value="MEDIUM">Medium</option>
+                  <option value="LOW">Low</option>
+                  <option value="UNSUPPORTED">Unsupported</option>
+                </select>
+              </div>
+              <div>
+                <label htmlFor="history-analysis-status" className="block text-xs text-zinc-400 mb-1">
+                  Analysis status
+                </label>
+                <select
+                  id="history-analysis-status"
+                  value={filterDraft.analysis_status ?? ""}
+                  onChange={(event) => updateFilter("analysis_status", event.target.value)}
+                  className="w-full rounded-md bg-zinc-900 border border-zinc-700 px-2 py-2 text-xs text-zinc-200"
+                >
+                  <option value="">All statuses</option>
+                  <option value="COMPLETE">Complete</option>
+                  <option value="PARTIAL">Partial</option>
+                  <option value="UNSUPPORTED">Unsupported</option>
+                  <option value="LEGACY_RECORD">Legacy record</option>
+                </select>
+              </div>
+            </div>
+
+            <div>
+              <label htmlFor="history-project-id" className="block text-xs text-zinc-400 mb-1">
+                Project ID
+              </label>
+              <input
+                id="history-project-id"
+                type="text"
+                value={filterDraft.project_id ?? ""}
+                onChange={(event) => updateFilter("project_id", event.target.value)}
+                placeholder="Filter by project ID"
+                className="w-full rounded-md bg-zinc-900 border border-zinc-700 px-2.5 py-2 text-xs text-zinc-200"
+              />
+            </div>
+
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={clearFilters}
+                className="px-3 py-1.5 rounded-md border border-zinc-700 text-xs text-zinc-300 hover:bg-zinc-800"
+              >
+                Clear filters
+              </button>
+              <button
+                type="submit"
+                disabled={isLoading}
+                className="px-3 py-1.5 rounded-md bg-emerald-600 text-xs font-medium text-white hover:bg-emerald-500 disabled:opacity-50"
+              >
+                Apply filters
+              </button>
+            </div>
+          </form>
           {/* Content */}
           <div className="flex-1 overflow-y-auto py-3 space-y-2.5">
             {isLoading ? (
@@ -455,6 +650,25 @@ export const HistoryDrawer: React.FC<HistoryDrawerProps> = ({
                   </div>
                 );
               })
+            )}
+
+            {loadMoreError && (
+              <p role="alert" className="text-xs text-rose-400 text-center py-2">
+                {loadMoreError}
+              </p>
+            )}
+
+            {nextCursor && (
+              <div className="flex justify-center py-3">
+                <button
+                  type="button"
+                  onClick={() => void loadMoreHistory()}
+                  disabled={isLoadingMore}
+                  className="px-4 py-2 rounded-md border border-zinc-700 text-xs text-zinc-300 hover:bg-zinc-800 disabled:opacity-50"
+                >
+                  {isLoadingMore ? "Loading..." : "Load more"}
+                </button>
+              </div>
             )}
           </div>
         </div>

@@ -196,7 +196,7 @@ def test_historical_null_provenance_record_loads_and_serializes(
     # API history list & detail remain backward compatible
     list_res = client.get("/api/history")
     assert list_res.status_code == 200
-    assert any(item["submission_id"] == sub.id for item in list_res.json())
+    assert any(item["submission_id"] == sub.id for item in list_res.json()["items"])
 
     detail_res = client.get(f"/api/history/{sub.id}")
     assert detail_res.status_code == 200

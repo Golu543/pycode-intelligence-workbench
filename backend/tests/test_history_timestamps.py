@@ -148,7 +148,7 @@ def test_history_endpoint_returns_offset_aware_created_at(client: TestClient, de
 
     response = client.get("/api/history")
     assert response.status_code == 200
-    items = response.json()
+    items = response.json()["items"]
     assert len(items) == 1
 
     raw = items[0]["created_at"]

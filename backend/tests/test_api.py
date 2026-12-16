@@ -155,14 +155,16 @@ def test_analyze_empty_code(client: TestClient):
 def test_history_endpoint(client: TestClient):
     response = client.get("/api/history")
     assert response.status_code == 200
-    assert isinstance(response.json(), list)
+    assert isinstance(response.json()["items"], list)
+    assert "next_cursor" in response.json()
 
 @pytest.mark.parametrize("limit", [1, 100])
 def test_history_accepts_boundary_limits(client: TestClient, limit: int):
     response = client.get(f"/api/history?limit={limit}")
 
     assert response.status_code == 200
-    assert isinstance(response.json(), list)
+    assert isinstance(response.json()["items"], list)
+    assert "next_cursor" in response.json()
 
 
 @pytest.mark.parametrize("limit", [0, -1, -10, 101, 1000000])
@@ -176,7 +178,8 @@ def test_history_default_limit(client: TestClient):
     response = client.get("/api/history")
 
     assert response.status_code == 200
-    assert isinstance(response.json(), list)
+    assert isinstance(response.json()["items"], list)
+    assert "next_cursor" in response.json()
 
 
 def test_delete_history_item_removes_record_and_reports_missing(client: TestClient):
@@ -186,15 +189,46 @@ def test_delete_history_item_removes_record_and_reports_missing(client: TestClie
     created = client.post("/api/analyze", json={"title": "Delete Me", "code": "def f():\n    return 1\n"})
     assert created.status_code == 200
     submission_id = created.json()["submission_id"]
-    assert any(item["submission_id"] == submission_id for item in client.get("/api/history").json())
+    assert any(item["submission_id"] == submission_id for item in client.get("/api/history").json()["items"])
 
     deleted = client.delete(f"/api/history/{submission_id}")
     assert deleted.status_code == 204
     assert deleted.content == b""
 
-    assert not any(item["submission_id"] == submission_id for item in client.get("/api/history").json())
+    assert not any(item["submission_id"] == submission_id for item in client.get("/api/history").json()["items"])
     assert client.get(f"/api/history/{submission_id}").status_code == 404
 
     again = client.delete(f"/api/history/{submission_id}")
     assert again.status_code == 404
     assert again.json()["detail"] == "Submission not found."
+
+
+def test_analyze_distinguishes_generator_consumption_patterns(client: TestClient):
+    response = client.post("/api/analyze", json={"title": "Generator consumers", "code": """
+def values(n):
+    for i in range(n):
+        yield i
+
+def lazy(n):
+    return enumerate(values(n))
+
+def eager(n):
+    return any(values(n))
+
+def first(n):
+    return next(values(n))
+
+def loop(n):
+    for value in values(n):
+        pass
+"""})
+    assert response.status_code == 200
+    data = response.json()
+    assert data["success"] is True
+    costs = {item["name"]: item["time_complexity"] for item in data["function_analyses"]}
+    assert costs == {"values": "O(n)", "lazy": "O(1)", "eager": "O(n)", "first": "O(1)", "loop": "O(n)"}
+    modes = {
+        site["caller_id"].split("@")[0]: site["generator_consumption"]
+        for site in data["call_graph"]["call_sites"] if site["callee_name"] == "values"
+    }
+    assert modes == {"lazy": "deferred", "eager": "full", "first": "one", "loop": "full"}

@@ -51,7 +51,7 @@ def test_valid_token_is_accepted(client: TestClient, oidc_config):
     response = client.get("/api/history", headers=bearer(make_token(sub="user-a")))
 
     assert response.status_code == 200
-    assert response.json() == []
+    assert response.json()["items"] == []
 
 
 def test_invalid_signature_is_rejected(client: TestClient, oidc_config):
@@ -179,7 +179,7 @@ def test_identity_is_stable_across_tokens_for_same_subject(client: TestClient, o
 
     second = client.get("/api/history", headers=bearer(make_token(sub="stable-user")))
     assert second.status_code == 200
-    assert [item["submission_id"] for item in second.json()] == [submission_id]
+    assert [item["submission_id"] for item in second.json()["items"]] == [submission_id]
 
 
 def test_same_subject_with_different_issuers_resolves_to_distinct_users():
@@ -208,7 +208,7 @@ def test_email_is_not_an_identity_key(client: TestClient, oidc_config):
         headers=bearer(make_token(sub="subject-b", email="shared@example.com")),
     )
     assert second.status_code == 200
-    assert second.json() == []
+    assert second.json()["items"] == []
     assert first_id  # record exists but is not visible to subject-b
 
 
@@ -275,7 +275,7 @@ def test_development_mode_ignores_client_supplied_identity(client: TestClient):
     submission_id = response.json()["submission_id"]
     assert submission_id
 
-    assert [item["submission_id"] for item in client.get("/api/history").json()] == [submission_id]
+    assert [item["submission_id"] for item in client.get("/api/history").json()["items"]] == [submission_id]
 
 
 def test_development_mode_never_falls_back_when_oidc_is_misconfigured(client: TestClient, monkeypatch):

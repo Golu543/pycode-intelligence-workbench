@@ -62,7 +62,10 @@ function openDeleteFor(title: string) {
 }
 
 beforeEach(() => {
-  mockedGetHistory.mockResolvedValue(ITEMS.map((item) => ({ ...item })));
+  mockedGetHistory.mockResolvedValue({
+    items: ITEMS.map((item) => ({ ...item })),
+    next_cursor: null,
+  });
 });
 
 afterEach(() => {
@@ -70,6 +73,44 @@ afterEach(() => {
   vi.clearAllMocks();
 });
 
+describe("HistoryDrawer filters and pagination", () => {
+  it("applies the search filter through the paginated history API", async () => {
+    await renderDrawer();
+
+    fireEvent.change(screen.getByLabelText("Search title or code"), {
+      target: { value: "Binary" },
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Apply filters" }));
+
+    await waitFor(() => {
+      expect(mockedGetHistory).toHaveBeenLastCalledWith({ q: "Binary" });
+    });
+  });
+
+  it("loads the next page and appends its history items", async () => {
+    mockedGetHistory
+      .mockResolvedValueOnce({
+        items: [{ ...ITEMS[0] }],
+        next_cursor: "cursor-page-2",
+      })
+      .mockResolvedValueOnce({
+        items: [{ ...ITEMS[1] }],
+        next_cursor: null,
+      });
+
+    await renderDrawer();
+
+    fireEvent.click(screen.getByRole("button", { name: "Load more" }));
+
+    await screen.findByText("Binary Search");
+
+    expect(mockedGetHistory).toHaveBeenLastCalledWith({}, "cursor-page-2");
+    expect(screen.getByText("Pair Finder")).toBeTruthy();
+    expect(screen.getByText("Binary Search")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Load more" })).toBeNull();
+  });
+});
 describe("HistoryDrawer delete controls", () => {
   it("renders a keyboard-accessible delete button for every history item", async () => {
     await renderDrawer();
@@ -197,7 +238,7 @@ describe("HistoryDrawer delete controls", () => {
     await waitFor(() => expect(screen.queryByText("Pair Finder")).toBeNull());
 
     // The backend now lists only the remaining record.
-    mockedGetHistory.mockResolvedValueOnce([{ ...ITEMS[1] }]);
+    mockedGetHistory.mockResolvedValueOnce({ items: [{ ...ITEMS[1] }], next_cursor: null });
     fireEvent.click(screen.getByTitle("Refresh History"));
 
     await screen.findByText("Binary Search");
