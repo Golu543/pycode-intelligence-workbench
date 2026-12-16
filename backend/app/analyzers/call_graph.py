@@ -387,7 +387,11 @@ class CallGraph:
                 # such as clear(), but its name alone does not prove that the
                 # built-in container cost model applies or that its body should
                 # be composed as an ordinary helper call.
-                if callee_info is not None and callee_name in BUILTIN_CONTAINER_METHODS:
+                if (
+                    callee_info is not None
+                    and isinstance(node.func, ast.Attribute)
+                    and callee_name in BUILTIN_CONTAINER_METHODS
+                ):
                     callee_info = None
                     unresolved_reason = f"dynamic_dispatch:{callee_name}"
 
