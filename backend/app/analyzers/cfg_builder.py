@@ -757,6 +757,119 @@ class CFGBuilder:
             return any(CFGBuilder._is_irrefutable_match_pattern(p) for p in pattern.patterns)
         return False
 
+    @staticmethod
+    def _extract_static_literal(node: ast.AST) -> Tuple[bool, Any]:
+        """Extracts a safe primitive literal value without executing any code."""
+        if isinstance(node, ast.Constant) and type(node.value) in (int, float, str, bytes, bool, type(None)):
+            return True, node.value
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
+            if isinstance(node.operand, ast.Constant) and type(node.operand.value) in (int, float):
+                val = node.operand.value
+                return True, (-val if isinstance(node.op, ast.USub) else +val)
+        return False, None
+
+    @classmethod
+    def _eval_static_match_pattern(cls, subject_known: bool, subject_val: Any, pattern: ast.AST) -> Optional[bool]:
+        """Conservatively evaluates whitelisted literal/singleton/OR/irrefutable match patterns."""
+        match_as = getattr(ast, "MatchAs", None)
+        match_singleton = getattr(ast, "MatchSingleton", None)
+        match_value = getattr(ast, "MatchValue", None)
+        match_or = getattr(ast, "MatchOr", None)
+
+        if match_as is not None and isinstance(pattern, match_as):
+            if pattern.pattern is None:
+                return True
+            return cls._eval_static_match_pattern(subject_known, subject_val, pattern.pattern)
+
+        if match_singleton is not None and isinstance(pattern, match_singleton):
+            if not subject_known:
+                return None
+            return subject_val is pattern.value
+
+        if match_value is not None and isinstance(pattern, match_value):
+            if not subject_known:
+                return None
+            pat_ok, pat_val = cls._extract_static_literal(pattern.value)
+            if not pat_ok:
+                return None
+            return subject_val == pat_val
+
+        if match_or is not None and isinstance(pattern, match_or):
+            outcomes = [cls._eval_static_match_pattern(subject_known, subject_val, sub) for sub in pattern.patterns]
+            if any(o is True for o in outcomes):
+                return True
+            if all(o is False for o in outcomes):
+                return False
+            return None
+
+        return None
+
+    @classmethod
+    def _eval_static_guard(cls, guard: Optional[ast.AST]) -> Optional[bool]:
+        """Conservatively evaluates side-effect-free literal guard expressions."""
+        if guard is None:
+            return True
+        ok, val = cls._extract_static_literal(guard)
+        if ok:
+            return bool(val)
+        if isinstance(guard, ast.UnaryOp) and isinstance(guard.op, ast.Not):
+            inner = cls._eval_static_guard(guard.operand)
+            return (not inner) if inner is not None else None
+        if isinstance(guard, ast.BoolOp):
+            if isinstance(guard.op, ast.And):
+                saw_none = False
+                for v in guard.values:
+                    r = cls._eval_static_guard(v)
+                    if r is False:
+                        return False
+                    if r is None:
+                        saw_none = True
+                return None if saw_none else True
+            if isinstance(guard.op, ast.Or):
+                saw_none = False
+                for v in guard.values:
+                    r = cls._eval_static_guard(v)
+                    if r is True:
+                        return True
+                    if r is None:
+                        saw_none = True
+                return None if saw_none else False
+        if isinstance(guard, ast.Compare):
+            left_ok, left_val = cls._extract_static_literal(guard.left)
+            if not left_ok:
+                return None
+            curr = left_val
+            for op, comp in zip(guard.ops, guard.comparators):
+                right_ok, right_val = cls._extract_static_literal(comp)
+                if not right_ok:
+                    return None
+                try:
+                    if isinstance(op, ast.Eq):
+                        res = curr == right_val
+                    elif isinstance(op, ast.NotEq):
+                        res = curr != right_val
+                    elif isinstance(op, ast.Lt):
+                        res = curr < right_val
+                    elif isinstance(op, ast.LtE):
+                        res = curr <= right_val
+                    elif isinstance(op, ast.Gt):
+                        res = curr > right_val
+                    elif isinstance(op, ast.GtE):
+                        res = curr >= right_val
+                    elif isinstance(op, ast.Is):
+                        res = curr is right_val
+                    elif isinstance(op, ast.IsNot):
+                        res = curr is not right_val
+                    else:
+                        return None
+                except TypeError:
+                    return None
+                if not res:
+                    return False
+                curr = right_val
+            return True
+        return None
+
     def _handle_match(self, stmt: ast.Match, curr: BasicBlock) -> Optional[BasicBlock]:
         """Build a conservative, source-ordered CFG for a PEP 634 match statement.
 
@@ -836,6 +949,7 @@ class CFGBuilder:
                         )
 
         self._add_edge(subject_block.block_id, pattern_blocks[0].block_id, edge_type="fallthrough")
+        subject_known, subject_val = self._extract_static_literal(stmt.subject)
 
         for index, (case, pattern_block, is_irrefutable) in enumerate(
             zip(stmt.cases, pattern_blocks, irrefutable_patterns), start=1
@@ -851,7 +965,32 @@ class CFGBuilder:
                 lineno=getattr(case.pattern, "lineno", stmt.lineno),
             )
 
-            if case.guard is not None:
+            pat_outcome = self._eval_static_match_pattern(subject_known, subject_val, case.pattern)
+            guard_outcome = self._eval_static_guard(case.guard)
+
+            if pat_outcome is False:
+                self._add_edge(
+                    pattern_block.block_id,
+                    next_case_id,
+                    edge_type="branch_false",
+                    label="Pattern statically false; try next case",
+                )
+                self._build_statements(case.body, current_block=case_body)
+                continue
+
+            if guard_outcome is False:
+                if not is_irrefutable and pat_outcome is None:
+                    self._record_decision("match_case", 1)
+                self._add_edge(
+                    pattern_block.block_id,
+                    next_case_id,
+                    edge_type="branch_false",
+                    label="Guard statically false; try next case",
+                )
+                self._build_statements(case.body, current_block=case_body)
+                continue
+
+            if case.guard is not None and guard_outcome is None:
                 self._record_decision("match_guard", 1)
                 guard_text = ast.unparse(case.guard)
                 if isinstance(case.guard, ast.BoolOp):
@@ -902,7 +1041,7 @@ class CFGBuilder:
                     label="Pattern matches",
                 )
 
-            if not is_irrefutable:
+            if not is_irrefutable and pat_outcome is None:
                 self._record_decision("match_case", 1)
                 self._add_edge(
                     pattern_block.block_id,
