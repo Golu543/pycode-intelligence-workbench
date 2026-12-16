@@ -329,6 +329,16 @@ class CallGraph:
                 callee_info, unresolved_reason = self.outer.index.resolve_call(caller_id, node)
                 callee_name = self.outer._extract_callee_name(node.func)
 
+                # Preserve the established conservative handling of methods
+                # whose names are covered by the generic built-in container
+                # cost model. A custom class may define (or inherit) a method
+                # such as clear(), but its name alone does not prove that the
+                # built-in container cost model applies or that its body should
+                # be composed as an ordinary helper call.
+                if callee_info is not None and callee_name in BUILTIN_CONTAINER_METHODS:
+                    callee_info = None
+                    unresolved_reason = f"dynamic_dispatch:{callee_name}"
+
                 # Check if this call is the iterator expression of the innermost loop
                 is_in_iter_header = False
                 if loop_stack:
