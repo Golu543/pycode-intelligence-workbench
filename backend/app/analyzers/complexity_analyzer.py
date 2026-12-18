@@ -32,7 +32,11 @@ class ComplexityAnalyzer:
         self.structure_analyzer = StructureAnalyzer()
         self.metrics_pipeline = UnifiedMetricsPipeline()
 
-    def analyze(self, tree: ast.AST) -> AnalyzeResponse:
+    def analyze(
+        self,
+        tree: ast.AST,
+        target_python_syntax_version: Optional[str] = None,
+    ) -> AnalyzeResponse:
         # 0. Execute unified Phase 1B.2 static metrics pipeline
         scope_metrics, project_metrics = self.metrics_pipeline.run(tree)
 
@@ -151,7 +155,9 @@ class ComplexityAnalyzer:
 
         known_time_comp = chosen_cost.known_time_complexity or (time_comp if analysis_complete else "O(1)")
         known_space_comp = chosen_cost.known_space_complexity or space_comp
-        provenance = collect_analysis_provenance()
+        provenance = collect_analysis_provenance(
+            target_python_syntax_version=target_python_syntax_version
+        )
 
         return AnalyzeResponse(
             success=(confidence != "UNSUPPORTED"),

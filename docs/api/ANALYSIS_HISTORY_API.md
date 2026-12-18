@@ -42,7 +42,7 @@ The route:
 4. Applies the requested limit.
 5. Constructs a HistoryItemResponse for each result.
 
-Because the list query uses an inner join to CodeSubmission, returned records normally have a matching submission. The code_snippet contains the first 120 characters of the associated submission's code, followed by ... when the source is longer. The response-building code also defines fallback values (Untitled and an empty snippet) if the submission relationship is unavailable, although an orphaned result would ordinarily be excluded by the inner join.
+Because every `AnalysisResult` requires a valid `submission_id` (`NOT NULL` foreign key to `code_submissions.id`) and ownership is derived solely from `CodeSubmission.user_id`, the list query inner-joins `CodeSubmission` and every returned record has a matching submission. The `code_snippet` contains the first 120 characters of the associated submission's `code`, followed by `...` when the source is longer, and `title` is read directly from `CodeSubmission.title` without unreachable fallback placeholders.
 
 ### Response
 
@@ -122,7 +122,7 @@ The response uses HistoryDetailResponse and includes:
 - detected_patterns and optimization_suggestions
 - created_at
 
-The title falls back to Untitled and the code falls back to an empty string when the associated submission is unavailable.
+Because `AnalysisResult.submission_id` is `NOT NULL` and ownership is enforced through the `CodeSubmission` inner join, `title` and `code` are always read directly from the associated `CodeSubmission` without fallback values.
 
 
 ## 4. Delete History Entry
@@ -284,9 +284,20 @@ During application startup, backend/app/main.py performs a database connectivity
 
 - For SQLite, the application creates missing tables using SQLAlchemy Base.metadata.create_all.
 - Startup database connection failures are logged as warnings, and the application continues starting.
-- The repository contains the Alembic migration chain at backend/alembic/versions/: `c79742664bb5` (initial schema), `d8912ef54321` (comparison snapshot) and `5f3c9a1d7e42` (authentication identity and submission ownership).
+- The repository contains the Alembic migration chain at backend/alembic/versions/: `c79742664bb5` (initial schema), `d8912ef54321` (comparison snapshot), `baf001584dee` (analysis provenance), `5f3c9a1d7e42` (authentication identity and submission ownership), and `9a4e7c2b1d08` (enforce `NOT NULL` on `analysis_results.submission_id`).
 - The migration environment reads the database URL from application settings; `backend/alembic.ini` supplies the script location.
-- The ownership migration is non-destructive: existing rows keep NULL ownership and remain inaccessible to regular users.
+- The ownership migration (`5f3c9a1d7e42`) is non-destructive: existing rows keep NULL ownership and remain inaccessible to regular users.
+- Every `AnalysisResult` requires a valid `CodeSubmission` (`analysis_results.submission_id` is `NOT NULL`, referencing `code_submissions.id` with `ON DELETE CASCADE`), and record ownership comes exclusively from `CodeSubmission.user_id`.
+- Before altering `analysis_results.submission_id` to `NOT NULL` via `batch_alter_table`, migration `9a4e7c2b1d08` counts rows where `submission_id IS NULL` and rows where a non-null `submission_id` points to a missing `code_submissions.id` (disjoint predicates so the total never double-counts). If any invalid rows exist, the upgrade aborts with an error reporting both counts and the total, and leaves the schema and rows unchanged.
+- Why nothing is deleted or reassigned automatically: orphaned or dangling `analysis_results` rows cannot be safely attributed to an owner or repaired automatically without risking data loss or unauthorized cross-user exposure. Affected records must be resolved through an explicit, approved recovery process before re-running the migration.
+- Inspect affected records before retrying the migration with:
+
+```sql
+SELECT ar.id, ar.submission_id, ar.created_at
+FROM analysis_results ar
+LEFT JOIN code_submissions cs ON cs.id = ar.submission_id
+WHERE ar.submission_id IS NULL OR cs.id IS NULL;
+```
 
 Apply migrations from `backend/` with `uv run alembic upgrade head`.
 

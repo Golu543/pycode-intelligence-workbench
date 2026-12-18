@@ -1,20 +1,22 @@
 import React from "react";
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { render, screen, fireEvent, cleanup, waitFor, act } from "@testing-library/react";
-import type { HistoryComparisonResponse, HistoryDeleteOutcome, HistoryItem } from "@/types/analysis";
+import type { HistoryComparisonResponse, HistoryDeleteOutcome, HistoryItem, HistoryTrendsResponse } from "@/types/analysis";
 
 vi.mock("@/lib/api", () => ({
   getHistory: vi.fn(),
   compareHistory: vi.fn(),
+  getHistoryTrends: vi.fn(),
   deleteHistoryItem: vi.fn(),
 }));
 
-import { compareHistory, getHistory, deleteHistoryItem } from "@/lib/api";
+import { compareHistory, getHistory, getHistoryTrends, deleteHistoryItem } from "@/lib/api";
 import { HistoryDrawer } from "./HistoryDrawer";
 
 const mockedCompareHistory = vi.mocked(compareHistory);
 const mockedGetHistory = vi.mocked(getHistory);
 const mockedDeleteHistoryItem = vi.mocked(deleteHistoryItem);
+const mockedGetHistoryTrends = vi.mocked(getHistoryTrends);
 
 const ITEMS: HistoryItem[] = [
   {
@@ -106,8 +108,8 @@ describe("HistoryDrawer filters and pagination", () => {
     await screen.findByText("Binary Search");
 
     expect(mockedGetHistory).toHaveBeenLastCalledWith({}, "cursor-page-2");
-    expect(screen.getByText("Pair Finder")).toBeTruthy();
-    expect(screen.getByText("Binary Search")).toBeTruthy();
+    expect(screen.getAllByText("Pair Finder").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("Binary Search").length).toBeGreaterThan(0);
     expect(screen.queryByRole("button", { name: "Load more" })).toBeNull();
   });
 });
@@ -155,7 +157,7 @@ describe("HistoryDrawer delete controls", () => {
 
     expect(mockedDeleteHistoryItem).not.toHaveBeenCalled();
     expect(screen.queryByRole("group")).toBeNull();
-    expect(screen.getByText("Pair Finder")).toBeTruthy();
+    expect(screen.getAllByText("Pair Finder")[0]).toBeTruthy();
     expect(document.activeElement).toBe(
       screen.getByRole("button", { name: 'Delete analysis "Pair Finder"' })
     );
@@ -185,14 +187,14 @@ describe("HistoryDrawer delete controls", () => {
     expect((pendingButton as HTMLButtonElement).disabled).toBe(true);
     expect((screen.getByRole("button", { name: "Cancel" }) as HTMLButtonElement).disabled).toBe(true);
     // Still listed while the request is in flight.
-    expect(screen.getByText("Pair Finder")).toBeTruthy();
+    expect(screen.getAllByText("Pair Finder")[0]).toBeTruthy();
 
     await act(async () => {
       pending.resolve("deleted");
     });
 
     expect(screen.queryByText("Pair Finder")).toBeNull();
-    expect(screen.getByText("Binary Search")).toBeTruthy();
+    expect(screen.getAllByText("Binary Search")[0]).toBeTruthy();
     expect(screen.getByRole("status").textContent).toContain('Deleted "Pair Finder" from history.');
     expect(onSelectSubmission).not.toHaveBeenCalled();
   });
@@ -207,7 +209,7 @@ describe("HistoryDrawer delete controls", () => {
     const alert = await screen.findByRole("alert");
     expect(alert.textContent).toContain("Database unavailable");
     expect(alert.textContent).toContain("The record was kept");
-    expect(screen.getByText("Pair Finder")).toBeTruthy();
+    expect(screen.getAllByText("Pair Finder")[0]).toBeTruthy();
 
     // Retrying succeeds and removes the record.
     mockedDeleteHistoryItem.mockResolvedValueOnce("deleted");
@@ -339,5 +341,135 @@ describe("HistoryDrawer delete controls", () => {
     expect(
       screen.getByText("Baseline provenance metadata unavailable (historical record).")
     ).toBeTruthy();
+  });
+});
+
+
+describe("HistoryDrawer metric trends", () => {
+  const thirdItem: HistoryItem = {
+    id: "result-3",
+    submission_id: "33333333-aaaa-bbbb-cccc-000000000003",
+    title: "Merge Sort",
+    code_snippet: "def merge_sort(arr): ...",
+    time_complexity: "O(n log n)",
+    space_complexity: "O(n)",
+    confidence: "HIGH",
+    created_at: "2026-12-08T12:00:00Z",
+  };
+
+  const trends: HistoryTrendsResponse = {
+    runs: [
+      {
+        submission_id: ITEMS[0].submission_id,
+        title: ITEMS[0].title,
+        created_at: ITEMS[0].created_at,
+        is_legacy: false,
+        compatibility_status: "COMPATIBLE",
+        compatibility_reasons: [],
+      },
+      {
+        submission_id: ITEMS[1].submission_id,
+        title: ITEMS[1].title,
+        created_at: ITEMS[1].created_at,
+        is_legacy: false,
+        compatibility_status: "COMPATIBLE",
+        compatibility_reasons: [],
+      },
+      {
+        submission_id: thirdItem.submission_id,
+        title: thirdItem.title,
+        created_at: thirdItem.created_at,
+        is_legacy: false,
+        compatibility_status: "COMPATIBLE",
+        compatibility_reasons: [],
+      },
+    ],
+    series: [
+      {
+        metric: "function_count",
+        label: "Function count",
+        metric_group: "code_statistics",
+        unit: "functions",
+        points: [
+          {
+            submission_id: ITEMS[0].submission_id,
+            created_at: ITEMS[0].created_at,
+            value: 4,
+            status: "AVAILABLE",
+          },
+          {
+            submission_id: ITEMS[1].submission_id,
+            created_at: ITEMS[1].created_at,
+            value: 6,
+            status: "AVAILABLE",
+          },
+          {
+            submission_id: thirdItem.submission_id,
+            created_at: thirdItem.created_at,
+            value: null,
+            status: "UNAVAILABLE",
+            reason: "Metric was not recorded for this run.",
+          },
+        ],
+      },
+    ],
+    disclaimer: "Static-analysis trends only.",
+  };
+
+  beforeEach(() => {
+    mockedGetHistory.mockResolvedValue({
+      items: [...ITEMS.map((item) => ({ ...item })), { ...thirdItem }],
+      next_cursor: null,
+    });
+    mockedGetHistoryTrends.mockResolvedValue(trends);
+  });
+
+  it("allows selecting three runs and requests trends for all selected runs", async () => {
+    await renderDrawer();
+
+    fireEvent.click(screen.getByTitle("Toggle Compare Mode"));
+
+    const first = screen.getByTestId(`history-item-${ITEMS[0].submission_id}`);
+    const second = screen.getByTestId(`history-item-${ITEMS[1].submission_id}`);
+    const third = screen.getByTestId(`history-item-${thirdItem.submission_id}`);
+
+    fireEvent.click(first);
+    fireEvent.click(second);
+    fireEvent.click(third);
+
+    expect(screen.getByText("3 runs selected")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "View Trends" }));
+
+    await screen.findByRole("heading", { name: "Analysis Run Trends" });
+
+    expect(mockedGetHistoryTrends).toHaveBeenCalledWith([
+      ITEMS[0].submission_id,
+      ITEMS[1].submission_id,
+      thirdItem.submission_id,
+    ]);
+  });
+
+  it("displays metric trends and unavailable-value explanations", async () => {
+    await renderDrawer();
+
+    fireEvent.click(screen.getByTitle("Toggle Compare Mode"));
+    fireEvent.click(screen.getByTestId(`history-item-${ITEMS[0].submission_id}`));
+    fireEvent.click(screen.getByTestId(`history-item-${ITEMS[1].submission_id}`));
+    fireEvent.click(screen.getByTestId(`history-item-${thirdItem.submission_id}`));
+    fireEvent.click(screen.getByRole("button", { name: "View Trends" }));
+
+    expect(
+      await screen.findByRole("heading", { name: "Analysis Run Trends" })
+    ).toBeTruthy();
+
+    expect(screen.getByText("Function count")).toBeTruthy();
+    expect(screen.getAllByText("Pair Finder")[0]).toBeTruthy();
+    expect(screen.getAllByText("Binary Search")[0]).toBeTruthy();
+    expect(screen.getAllByText("Merge Sort")[0]).toBeTruthy();
+    expect(
+      await screen.findByText("Unavailable: Metric was not recorded for this run.")
+    ).toBeTruthy();
+    expect(screen.getByText("Static-analysis trends only.")).toBeTruthy();
   });
 });

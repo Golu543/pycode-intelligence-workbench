@@ -624,8 +624,13 @@ def process(values):
     assert matched_diff.halstead_volume.status == "IDENTICAL"
 
 
-def test_canonical_scope_matching_ambiguous_duplicate_scopes_remain_unavailable():
+def test_canonical_scope_matching_ambiguous_duplicate_scopes_remain_unavailable(db_session: Session):
     """Verifies that multiple unmatched candidates sharing a normalized identity remain UNAVAILABLE."""
+    base_sub = CodeSubmission(title="Ambiguous Base", code="def process(): pass\n")
+    target_sub = CodeSubmission(title="Ambiguous Target", code="def process(): pass\n")
+    db_session.add_all([base_sub, target_sub])
+    db_session.flush()
+
     base_snap = {
         "schema_version": "1.0.0",
         "scope_metrics": [
@@ -640,8 +645,34 @@ def test_canonical_scope_matching_ambiguous_duplicate_scopes_remain_unavailable(
             {"scope_id": "build.process@7", "scope_type": "function", "name": "process", "lineno": 7},
         ],
     }
-    rec1 = AnalysisResult(comparison_snapshot=base_snap)
-    rec2 = AnalysisResult(comparison_snapshot=target_snap)
+    rec1 = AnalysisResult(
+        submission_id=base_sub.id,
+        time_complexity="O(1)",
+        space_complexity="O(1)",
+        confidence="HIGH",
+        complexity_reasoning="Base",
+        statistics={},
+        structure={"nodes": [], "edges": []},
+        graph_data={"active_complexity": "O(1)", "growth_points": []},
+        detected_patterns=[],
+        optimization_suggestions=[],
+        comparison_snapshot=base_snap,
+    )
+    rec2 = AnalysisResult(
+        submission_id=target_sub.id,
+        time_complexity="O(1)",
+        space_complexity="O(1)",
+        confidence="HIGH",
+        complexity_reasoning="Target",
+        statistics={},
+        structure={"nodes": [], "edges": []},
+        graph_data={"active_complexity": "O(1)", "growth_points": []},
+        detected_patterns=[],
+        optimization_suggestions=[],
+        comparison_snapshot=target_snap,
+    )
+    db_session.add_all([rec1, rec2])
+    db_session.commit()
 
     diff = ComparisonService.compare_records(rec1, rec2)
     proc_diffs = [s for s in diff.scope_metrics if s.scope_name == "process"]

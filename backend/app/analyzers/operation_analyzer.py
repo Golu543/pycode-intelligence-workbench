@@ -1,4 +1,5 @@
 import ast
+import weakref
 from functools import partial
 from typing import Callable, FrozenSet, Iterator, List, Dict, Any, Tuple, Set, Optional
 
@@ -742,6 +743,107 @@ def _has_dynamic_inner_allocation(elt: ast.AST, shadowed_names: Optional[Set[str
     return False
 
 
+def _is_established_subscript_receiver(node: ast.AST, active: FrozenSet[str]) -> bool:
+    """Return True when ``node`` is a receiver whose ``__getitem__`` result
+    size is statically established for :func:`_is_proven_constant_element`.
+
+    Established receivers are collection/string literals, unshadowed
+    ``range`` and constant-sized materializing-constructor calls, and
+    subscripts of established receivers (``[[1, 2], [3]][0][0]``). Any
+    other receiver -- a name, attribute, call result, or slice of an
+    unproven value -- may dispatch to a custom ``__getitem__`` that
+    returns an input-sized allocation, so it proves nothing.
+    """
+    if isinstance(node, (ast.List, ast.Tuple, ast.Set, ast.Dict)):
+        return True
+    if isinstance(node, ast.Constant):
+        return isinstance(node.value, (str, bytes))
+    if isinstance(node, ast.Call):
+        if not (isinstance(node.func, ast.Name) and node.func.id not in active):
+            return False
+        if node.func.id == "range":
+            return True
+        return (
+            node.func.id in MATERIALIZING_COLLECTION_CONSTRUCTORS
+            and _classify_materializing_call_size(node, set(active)) == "constant"
+        )
+    if isinstance(node, ast.Subscript):
+        return _is_established_subscript_receiver(node.value, active)
+    return False
+
+
+def _is_proven_constant_element(elt: ast.AST, shadowed_names: Optional[Set[str]] = None) -> bool:
+    """Return True when evaluating ``elt`` once is proven to allocate O(1) space.
+
+    This is stricter than "not a dynamic inner allocation": an unproven call
+    (``transform(x)``, ``data.copy()``, or a shadowed ``list(...)``) may
+    return an input-sized collection, so a fixed number of such elements
+    cannot be claimed constant and stays conservative. Only calls the
+    analyzer models exactly are proven: an unshadowed ``range`` (a lazy
+    iterator) and an unshadowed materializing constructor whose element
+    count is constant (``list(range(10))``).
+
+    Indexed and attribute access are implicit calls, so they get the same
+    treatment: ``view[index]`` may dispatch to a custom ``__getitem__``
+    and ``obj.payload`` may invoke a property/descriptor, either of which
+    can return an input-sized allocation even when the outer comprehension
+    runs a fixed number of times. A subscript is therefore proven only
+    when its receiver is statically established -- a collection/string
+    literal, an unshadowed constant-sized materializing constructor or
+    ``range``, or a subscript of one of those -- and attribute access is
+    never proven here. Lambda and generator-expression bodies do not run
+    when the element is created, so they are not inspected; nested
+    comprehension targets shadow built-ins for the expressions that see
+    them, following comprehension scoping.
+    """
+    shadowed = shadowed_names or set()
+    if _has_dynamic_inner_allocation(elt, shadowed):
+        return False
+    stack: List[Tuple[ast.AST, FrozenSet[str]]] = [(elt, frozenset(shadowed))]
+    while stack:
+        node, active = stack.pop()
+        if isinstance(node, (ast.Lambda, ast.GeneratorExp)):
+            continue
+        if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp)):
+            comp_active = set(active)
+            for gen in node.generators:
+                stack.append((gen.iter, frozenset(comp_active)))
+                comp_active.update(_collect_target_names(gen.target))
+                for if_expr in gen.ifs:
+                    stack.append((if_expr, frozenset(comp_active)))
+            if isinstance(node, ast.DictComp):
+                stack.append((node.key, frozenset(comp_active)))
+                stack.append((node.value, frozenset(comp_active)))
+            else:
+                stack.append((node.elt, frozenset(comp_active)))
+            continue
+        if isinstance(node, ast.Attribute):
+            # Property/descriptor access is an implicit call whose result
+            # size is not established by the attribute name alone.
+            return False
+        if isinstance(node, ast.Subscript):
+            # Indexed access is an implicit __getitem__ call: only a
+            # statically established receiver (see docstring) proves the
+            # result size. The receiver/index children are still visited
+            # below, so an unproven access nested inside a literal
+            # receiver (``[view[0], 2][0]``) is rejected too.
+            if not _is_established_subscript_receiver(node.value, active):
+                return False
+        if isinstance(node, ast.Call):
+            if not (isinstance(node.func, ast.Name) and node.func.id not in active):
+                return False
+            if node.func.id == "range":
+                pass
+            elif node.func.id in MATERIALIZING_COLLECTION_CONSTRUCTORS:
+                if _classify_materializing_call_size(node, set(active)) != "constant":
+                    return False
+            else:
+                return False
+        for child in ast.iter_child_nodes(node):
+            stack.append((child, active))
+    return True
+
+
 def _collect_expr_named_exprs(expr: Optional[ast.AST], shadowed: Set[str]) -> None:
     """Collect ``ast.NamedExpr`` targets inside ``expr`` without entering nested scopes.
 
@@ -883,23 +985,65 @@ class OperationAnalyzer:
     """Analyzes built-in operations, container allocations, performance pitfalls, and Python cost model."""
 
     def __init__(self):
-        self._module_shadow_cache: Dict[int, Set[str]] = {}
-        self._scope_shadow_cache: Dict[int, Set[str]] = {}
-        self._module_enclosing_cache: Dict[int, Dict[int, List[ast.AST]]] = {}
-        self._comp_shadow_cache: Dict[int, Dict[int, Set[str]]] = {}
+        # Caches are keyed by id(owner) but store only a weakref to the
+        # owner, verify identity on lookup, and evict the entry when the
+        # owner dies. Identity verification matters because a freed tree's
+        # id can be reused by an unrelated tree in a later analysis on the
+        # same analyzer, and a bare id hit would then return the previous
+        # tree's shadows. Weak ownership plus eviction matters because the
+        # analyzer outlives individual analyses (ComplexityAnalyzer retains
+        # its OperationAnalyzer across requests): strong owner references
+        # would retain every analyzed AST for the life of the server.
+        self._module_shadow_cache: Dict[int, Tuple[Any, Set[str]]] = {}
+        self._scope_shadow_cache: Dict[int, Tuple[Any, Set[str]]] = {}
+        # Enclosing-scope values are weakrefs to ancestor nodes for the
+        # same reason: storing the ancestor nodes themselves would retain
+        # the analyzed tree even with a weak owner reference.
+        self._module_enclosing_cache: Dict[int, Tuple[Any, Dict[int, List[Any]]]] = {}
+        self._comp_shadow_cache: Dict[int, Tuple[Any, Dict[int, Set[str]]]] = {}
+
+    @staticmethod
+    def _cache_get(cache: Dict[int, Tuple[Any, Any]], owner: Any) -> Optional[Any]:
+        entry = cache.get(id(owner))
+        if entry is not None and entry[0]() is owner:
+            return entry[1]
+        return None
+
+    @staticmethod
+    def _cache_put(cache: Dict[int, Tuple[Any, Any]], owner: Any, value: Any) -> Any:
+        key = id(owner)
+
+        def _evict(ref: Any, _cache: Dict[int, Tuple[Any, Any]] = cache, _key: int = key) -> None:
+            entry = _cache.get(_key)
+            if entry is not None and entry[0] is ref:
+                _cache.pop(_key, None)
+
+        try:
+            ref = weakref.ref(owner, _evict)
+        except TypeError:
+            # Owners that cannot be weak-referenced (e.g. a bare statement
+            # list when no tree is supplied) are not cached at all rather
+            # than retained strongly.
+            cache.pop(key, None)
+            return value
+        cache[key] = (ref, value)
+        return value
 
     def _get_enclosing_scopes(self, module_tree: ast.Module) -> Dict[int, List[ast.AST]]:
         """Map each function/lambda node id to its enclosing function/lambda ancestors."""
-        module_key = id(module_tree)
-        if module_key in self._module_enclosing_cache:
-            return self._module_enclosing_cache[module_key]
+        cached = self._cache_get(self._module_enclosing_cache, module_tree)
+        if cached is not None:
+            return {
+                node_id: [ancestor for ancestor in (ref() for ref in refs) if ancestor is not None]
+                for node_id, refs in cached.items()
+            }
 
-        enclosing_map: Dict[int, List[ast.AST]] = {}
+        enclosing_map: Dict[int, List[Any]] = {}
         stack: List[Tuple[ast.AST, Tuple[ast.AST, ...]]] = [(module_tree, ())]
         while stack:
             node, ancestors = stack.pop()
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
-                enclosing_map[id(node)] = list(ancestors)
+                enclosing_map[id(node)] = [weakref.ref(ancestor) for ancestor in ancestors]
                 child_ancestors = ancestors + (node,)
                 if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     for def_child in (
@@ -918,19 +1062,24 @@ class OperationAnalyzer:
             for child in ast.iter_child_nodes(node):
                 stack.append((child, ancestors))
 
-        self._module_enclosing_cache[module_key] = enclosing_map
-        return enclosing_map
-
+        self._cache_put(self._module_enclosing_cache, module_tree, enclosing_map)
+        return {
+            node_id: [ancestor for ancestor in (ref() for ref in refs) if ancestor is not None]
+            for node_id, refs in enclosing_map.items()
+        }
     def get_comprehension_shadows(
         self,
         statements: List[ast.AST],
         tree: Optional[ast.AST] = None,
     ) -> Dict[int, Set[str]]:
         """Return cached map of node id -> comprehension-local target bindings."""
-        scope_key = id(tree) if tree is not None else id(statements)
-        if scope_key not in self._comp_shadow_cache:
-            self._comp_shadow_cache[scope_key] = _collect_comprehension_shadows(list(statements))
-        return self._comp_shadow_cache[scope_key]
+        owner = tree if tree is not None else statements
+        cached = self._cache_get(self._comp_shadow_cache, owner)
+        if cached is None:
+            cached = self._cache_put(
+                self._comp_shadow_cache, owner, _collect_comprehension_shadows(list(statements))
+            )
+        return cached
 
     def get_shadowed_names(
         self,
@@ -942,26 +1091,35 @@ class OperationAnalyzer:
         """Return cached names that may shadow built-ins in this scope, enclosing
         function/module scopes, or enclosing comprehensions at ``target_node``.
         """
-        scope_key = id(tree) if tree is not None else id(statements)
-        if scope_key in self._scope_shadow_cache:
-            shadowed_names = set(self._scope_shadow_cache[scope_key])
+        owner = tree if tree is not None else statements
+        cached_scope = self._cache_get(self._scope_shadow_cache, owner)
+        if cached_scope is not None:
+            shadowed_names = set(cached_scope)
         else:
             shadowed_names = _collect_shadowed_names(tree, statements)
-            self._scope_shadow_cache[scope_key] = set(shadowed_names)
+            self._cache_put(self._scope_shadow_cache, owner, set(shadowed_names))
 
         if module_tree is not None:
-            module_key = id(module_tree)
-            if module_key not in self._module_shadow_cache:
-                self._module_shadow_cache[module_key] = _collect_shadowed_names(module_tree, module_tree.body)
-            shadowed_names.update(self._module_shadow_cache[module_key])
+            cached_module = self._cache_get(self._module_shadow_cache, module_tree)
+            if cached_module is None:
+                cached_module = self._cache_put(
+                    self._module_shadow_cache,
+                    module_tree,
+                    _collect_shadowed_names(module_tree, module_tree.body),
+                )
+            shadowed_names.update(cached_module)
 
             if tree is not None:
                 for ancestor in self._get_enclosing_scopes(module_tree).get(id(tree), ()):
-                    anc_key = id(ancestor)
-                    if anc_key not in self._scope_shadow_cache:
+                    cached_ancestor = self._cache_get(self._scope_shadow_cache, ancestor)
+                    if cached_ancestor is None:
                         anc_body, _ = _scope_body(ancestor)
-                        self._scope_shadow_cache[anc_key] = _collect_shadowed_names(ancestor, anc_body)
-                    shadowed_names.update(self._scope_shadow_cache[anc_key])
+                        cached_ancestor = self._cache_put(
+                            self._scope_shadow_cache,
+                            ancestor,
+                            _collect_shadowed_names(ancestor, anc_body),
+                        )
+                    shadowed_names.update(cached_ancestor)
 
         if target_node is not None:
             comp_shadows = self.get_comprehension_shadows(statements, tree=tree)
@@ -1100,13 +1258,18 @@ class OperationAnalyzer:
                 if isinstance(node, ast.DictComp):
                     key_shadowed = shadowed | comp_shadow_map.get(id(node.key), set())
                     val_shadowed = shadowed | comp_shadow_map.get(id(node.value), set())
-                    is_matrix = (
+                    has_dynamic_inner = (
                         _has_dynamic_inner_allocation(node.key, key_shadowed)
                         or _has_dynamic_inner_allocation(node.value, val_shadowed)
                     )
+                    element_is_constant = (
+                        _is_proven_constant_element(node.key, key_shadowed)
+                        and _is_proven_constant_element(node.value, val_shadowed)
+                    )
                 else:
                     elt_shadowed = shadowed | comp_shadow_map.get(id(node.elt), set())
-                    is_matrix = _has_dynamic_inner_allocation(node.elt, elt_shadowed)
+                    has_dynamic_inner = _has_dynamic_inner_allocation(node.elt, elt_shadowed)
+                    element_is_constant = _is_proven_constant_element(node.elt, elt_shadowed)
                 # The element test alone is not enough: a comprehension
                 # that runs a fixed number of times allocates at most a
                 # constant multiple of the per-iteration size, so
@@ -1115,11 +1278,11 @@ class OperationAnalyzer:
                 # generator must iterate a provably constant-sized
                 # collection for the cap to apply; a single
                 # input-dependent generator keeps the matrix.
-                if is_matrix and all(
+                all_generators_constant = all(
                     _is_constant_sized_iter(gen.iter, shadowed | comp_shadow_map.get(id(gen.iter), set()))
                     for gen in node.generators
-                ):
-                    is_matrix = False
+                )
+                is_matrix = has_dynamic_inner and not all_generators_constant
 
                 if is_matrix:
                     report.detected_allocations.append({
@@ -1140,16 +1303,37 @@ class OperationAnalyzer:
                             comp_kind = "Dict"
                         else:
                             comp_kind = "List"
-                        report.detected_allocations.append({
-                            "type": f"1D {comp_kind} Comprehension",
-                            "complexity": "O(n)",
-                            "line": getattr(node, "lineno", 0),
-                            "snippet": f"{comp_kind} comprehension allocation"
-                        })
-                        report.space_complexity_from_allocations = "O(n)"
-                        report.space_reasoning.append(
-                            f"{comp_kind} comprehension creates a new collection sized proportionally to input, requiring O(n) auxiliary space."
-                        )
+                        if all_generators_constant and element_is_constant:
+                            # Every generator iterates a provably
+                            # fixed-size source and each element is proven
+                            # constant-sized, so the whole collection is
+                            # O(1) auxiliary space: record it as such
+                            # without raising the allocation bound (a
+                            # larger allocation elsewhere still wins).
+                            # A fixed number of input-sized or unproven
+                            # elements stays O(n) below, as does an
+                            # unprovable generator size.
+                            report.detected_allocations.append({
+                                "type": f"1D {comp_kind} Comprehension",
+                                "complexity": "O(1)",
+                                "line": getattr(node, "lineno", 0),
+                                "snippet": f"{comp_kind} comprehension allocation"
+                            })
+                            report.space_reasoning.append(
+                                f"{comp_kind} comprehension iterates only fixed-size sources, "
+                                "so it creates a constant-sized collection requiring O(1) auxiliary space."
+                            )
+                        else:
+                            report.detected_allocations.append({
+                                "type": f"1D {comp_kind} Comprehension",
+                                "complexity": "O(n)",
+                                "line": getattr(node, "lineno", 0),
+                                "snippet": f"{comp_kind} comprehension allocation"
+                            })
+                            report.space_complexity_from_allocations = "O(n)"
+                            report.space_reasoning.append(
+                                f"{comp_kind} comprehension creates a new collection sized proportionally to input, requiring O(n) auxiliary space."
+                            )
 
             elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mult):
                 is_list_mult = False

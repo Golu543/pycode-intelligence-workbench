@@ -18,6 +18,7 @@ BACKEND_DIR = Path(__file__).resolve().parents[1]
 PRE_AUTH_REVISION = "d8912ef54321"
 PROVENANCE_REVISION = "baf001584dee"
 AUTH_REVISION = "5f3c9a1d7e42"
+HEAD_REVISION = "9a4e7c2b1d08"
 
 
 def _run_alembic(db_path: Path, *args: str) -> subprocess.CompletedProcess:
@@ -40,17 +41,17 @@ def _columns(connection: sqlite3.Connection, table: str) -> set[str]:
 
 
 def test_the_migration_graph_has_exactly_one_head(tmp_path):
-    """The merged provenance migration and this revision form one linear chain."""
+    """The migration graph forms a single linear chain ending at head."""
 
     result = _run_alembic(tmp_path / "heads.db", "heads")
     assert result.returncode == 0, result.stderr
 
     heads = [line.split()[0] for line in result.stdout.splitlines() if line.strip()]
-    assert heads == [AUTH_REVISION], result.stdout
+    assert heads == [HEAD_REVISION], result.stdout
 
 
 def test_auth_migration_follows_the_merged_provenance_revision(tmp_path):
-    """No branch is created: ``baf001584dee`` is the direct parent."""
+    """No branch is created: ``baf001584dee`` is the direct parent of ``5f3c9a1d7e42``."""
 
     result = _run_alembic(tmp_path / "history.db", "history")
     assert result.returncode == 0, result.stderr
@@ -58,6 +59,7 @@ def test_auth_migration_follows_the_merged_provenance_revision(tmp_path):
     parentage = f"{PROVENANCE_REVISION} -> {AUTH_REVISION}"
     assert any(parentage in line for line in result.stdout.splitlines()), result.stdout
     assert f"{PRE_AUTH_REVISION} -> {PROVENANCE_REVISION}" in result.stdout
+    assert f"{AUTH_REVISION} -> {HEAD_REVISION}" in result.stdout
 
 
 @pytest.fixture
@@ -175,7 +177,7 @@ def test_upgrade_keeps_the_merged_provenance_column_and_data(legacy_database):
         assert "provenance" in _columns(connection, "analysis_results")
         assert connection.execute(
             "SELECT version_num FROM alembic_version"
-        ).fetchone() == (AUTH_REVISION,)
+        ).fetchone() == (HEAD_REVISION,)
         assert connection.execute(
             "SELECT COUNT(*) FROM analysis_results WHERE id = 'legacy-result'"
         ).fetchone()[0] == 1

@@ -5,6 +5,8 @@ from sqlalchemy.orm import Session
 from app.analyzers.ast_parser import SafeASTParser
 from app.analyzers.complexity_analyzer import ComplexityAnalyzer
 from app.analyzers.provenance import collect_analysis_provenance
+from app.core.config import settings
+from app.core.python_version import format_target_python_version, validate_target_python_version
 from app.schemas.analysis import (
     AnalyzeRequest,
     AnalyzeResponse,
@@ -28,8 +30,38 @@ class AnalysisService:
         db: Optional[Session] = None,
         user_id: Optional[str] = None,
     ) -> AnalyzeResponse:
+        effective_target_version = (
+            request.target_python_version
+            if request.target_python_version is not None
+            else settings.DEFAULT_TARGET_PYTHON_VERSION
+        )
+        if effective_target_version is not None:
+            try:
+                parsed_target = validate_target_python_version(effective_target_version)
+                effective_target_version = (
+                    format_target_python_version(parsed_target)
+                    if parsed_target is not None
+                    else None
+                )
+            except ValueError as e:
+                return AnalyzeResponse(
+                    success=False,
+                    time_complexity="N/A",
+                    space_complexity="N/A",
+                    confidence="LOW",
+                    complexity_reasoning=f"Unsupported target Python syntax version: {e}",
+                    statistics=CodeStatistics(),
+                    detected_patterns=["Unsupported Target Python Version"],
+                    optimization_suggestions=[],
+                    structure=CodeStructureData(),
+                    graph=TheoreticalGraphData(active_complexity="O(1)", growth_points=[]),
+                )
+
         # 1. Parse AST
-        tree, syntax_error = self.parser.parse_code(request.code)
+        tree, syntax_error = self.parser.parse_code(
+            request.code,
+            target_python_version=effective_target_version,
+        )
 
         if syntax_error is not None:
             return AnalyzeResponse(
@@ -48,8 +80,10 @@ class AnalysisService:
 
         # 2. Perform static analysis
         response = self.analyzer.analyze(tree)
-        if response.provenance is None:
-            response.provenance = collect_analysis_provenance()
+        if response.provenance is None or effective_target_version is not None:
+            response.provenance = collect_analysis_provenance(
+                target_python_syntax_version=effective_target_version
+            )
 
         # 3. Optional persistence to Database
         if db is None:

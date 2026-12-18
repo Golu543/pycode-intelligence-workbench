@@ -3,14 +3,17 @@ import logging
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
+from app.analyzers.project_analyzer import ProjectAnalyzer
 from app.core.auth import get_current_user
 from app.db.database import get_db
 from app.models.models import Project, User
 from app.schemas.analysis import AnalyzeRequest, AnalyzeResponse
+from app.schemas.multi_module import ProjectAnalyzeRequest, ProjectAnalyzeResponse
 from app.services.analysis_service import AnalysisService
 
 router = APIRouter(prefix="/analyze", tags=["Analysis"])
 analysis_service = AnalysisService()
+project_analyzer = ProjectAnalyzer()
 logger = logging.getLogger(__name__)
 
 
@@ -56,4 +59,26 @@ def analyze_code(
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="An unexpected internal error occurred during static analysis."
+        )
+
+
+@router.post(
+    "/project",
+    response_model=ProjectAnalyzeResponse,
+    summary="Analyze multiple local Python modules statically without execution",
+)
+def analyze_project(
+    payload: ProjectAnalyzeRequest,
+    current_user: User = Depends(get_current_user),
+):
+    del current_user  # Auth gate enforced via dependency; no DB persistence for project batch.
+    try:
+        return project_analyzer.analyze_project(payload)
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("Unexpected internal error during multi-module static analysis")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="An unexpected internal error occurred during multi-module static analysis.",
         )

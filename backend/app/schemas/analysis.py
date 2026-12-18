@@ -1,7 +1,8 @@
 from collections.abc import Mapping
 from typing import List, Literal, Optional, Dict, Any
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
+from app.core.python_version import format_target_python_version, validate_target_python_version
 from app.schemas.metrics import UnifiedScopeMetrics, ProjectMetricsSummary
 from app.schemas.provenance import AnalysisProvenance
 
@@ -10,6 +11,21 @@ class AnalyzeRequest(BaseModel):
     code: str = Field(..., min_length=1, description="Python source code to analyze")
     title: Optional[str] = Field(default="Untitled Snippet", max_length=255)
     project_id: Optional[str] = None
+    target_python_version: Optional[str] = Field(
+        default=None,
+        description=(
+            "Optional target Python syntax version in 'major.minor' format "
+            "(for example, '3.10', '3.11', '3.13'). Defaults to the active backend interpreter version."
+        ),
+    )
+
+    @field_validator("target_python_version")
+    @classmethod
+    def _validate_target_python_version(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        parsed = validate_target_python_version(value)
+        return format_target_python_version(parsed) if parsed is not None else None
 
 
 class CodeStructureNode(BaseModel):

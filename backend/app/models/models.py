@@ -81,7 +81,7 @@ class AnalysisResult(Base):
     __tablename__ = "analysis_results"
 
     id = Column(String(36), primary_key=True, default=generate_uuid)
-    submission_id = Column(String(36), ForeignKey("code_submissions.id", ondelete="CASCADE"), nullable=True, index=True)
+    submission_id = Column(String(36), ForeignKey("code_submissions.id", ondelete="CASCADE"), nullable=False, index=True)
     
     # Core complexity outcomes
     time_complexity = Column(String(64), nullable=False)

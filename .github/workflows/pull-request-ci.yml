@@ -97,7 +97,7 @@ jobs:
           import os
           import psycopg
 
-          expected_head_revision = "5f3c9a1d7e42"
+          expected_head_revision = "9a4e7c2b1d08"
 
           expected_tables = {
               "users",
@@ -106,12 +106,13 @@ jobs:
               "analysis_results",
           }
 
-          # Columns added by the authentication and ownership migration:
+          # Columns added/constrained by recent migrations:
           # (data_type, is_nullable, character_maximum_length)
           expected_new_columns = {
               ("users", "issuer"): ("character varying", "YES", 255),
               ("users", "subject"): ("character varying", "YES", 255),
               ("code_submissions", "user_id"): ("character varying", "YES", 36),
+              ("analysis_results", "submission_id"): ("character varying", "NO", 36),
           }
 
           database_url = os.environ["DATABASE_URL"].replace(
@@ -155,6 +156,7 @@ jobs:
                         AND (
                           (table_name = 'users' AND column_name IN ('issuer', 'subject'))
                           OR (table_name = 'code_submissions' AND column_name = 'user_id')
+                          OR (table_name = 'analysis_results' AND column_name = 'submission_id')
                         )
                       """
                   ).fetchall()

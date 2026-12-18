@@ -6,6 +6,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from sqlalchemy import text
 
+from app.core.body_size_limit import RequestBodySizeLimitMiddleware
 from app.core.config import settings
 from app.db.database import engine, Base
 from app.api.routes import analyze, history, health
@@ -65,6 +66,13 @@ async def request_validation_exception_handler(
         status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
         content={"detail": jsonable_encoder(_sanitize_for_json_response(exc.errors()))},
     )
+
+# Request body size limit. Registered before CORS so CORSMiddleware wraps it
+# and 413 responses still carry CORS headers for the browser client.
+app.add_middleware(
+    RequestBodySizeLimitMiddleware,
+    max_body_bytes=settings.MAX_REQUEST_BODY_BYTES,
+)
 
 # CORS Middleware
 app.add_middleware(

@@ -40,8 +40,9 @@ The AST parsing stage is implemented by `SafeASTParser` in `backend/app/analyzer
                                        v
 +-------------------------------------------------------------------------------+
 | Tier 2: Parser Invocation                                                     |
-| - ast.parse(code)                                                             |
-| - Recovers from SyntaxError, MemoryError, TypeError                           |
+| - ast.parse(code, feature_version=...)                                      |
+| - Validates optional target_python_version (min 3.4 on <=3.12, 3.7 on 3.13+)  |
+| - Recovers from SyntaxError, ValueError, MemoryError, TypeError               |
 +-------------------------------------------------------------------------------+
                                        |
                                        v
@@ -71,6 +72,12 @@ The AST parsing stage is implemented by `SafeASTParser` in `backend/app/analyzer
 1. **Configurability Distinction**: Pre-parse limits (`MAX_CODE_LENGTH_BYTES`, `MAX_CODE_LINES`, and `MAX_BRACKET_NESTING`) are configuration-backed via Pydantic `BaseSettings` in `backend/app/core/config.py` and can be overridden via environment variables or a `.env` file. In contrast, post-parse AST node and depth limits (`MAX_AST_NODES` and `MAX_AST_DEPTH`) are defined as hardcoded class attributes on `SafeASTParser`.
 2. **Iterative Stack Traversal**: Post-parse validation iterates child nodes using an explicit Python list stack (`stack = [(tree, 1)]`). This design strictly avoids recursive function calls in Python, preventing Python call-stack exhaustion when inspecting deep syntax trees.
 3. **Parser Protection Boundary**: Before `ast.parse()` runs, `SafeASTParser._check_nesting_depth()` performs a tokenizer-aware bracket depth scan (`tokenize.generate_tokens`) so delimiters inside comments and string literals are ignored while pathological bracket nesting is rejected before CPython's C-extension parser constructs an AST. Post-parse validation (`MAX_AST_NODES`, `MAX_AST_DEPTH`) then bounds all downstream analyzers.
+
+### 2.3 Target Python Syntax Version Selection vs. Semantic Modeling
+
+- **Explicit Syntax Target (`target_python_version`)**: Callers may supply `target_python_version` (in `'major.minor'` format, e.g. `'3.10'`, `'3.11'`) on `AnalyzeRequest` or pass it to `SafeASTParser.parse_code()`, or deployments may configure `settings.DEFAULT_TARGET_PYTHON_VERSION`. When omitted, the parser defaults to the active backend interpreter's grammar (`feature_version=None`), preserving backward compatibility.
+- **Validation & Bounds**: Target versions are validated by `validate_target_python_version()` in `backend/app/core/python_version.py` (minimum `3.4` on Python <= 3.12, `3.7` on Python 3.13+, up to the active runtime version). Malformed strings, below-minimum targets, or versions newer than the running backend interpreter return a structured validation error (HTTP `422` on `POST /api/analyze`, or `SyntaxErrorInfo` on direct `SafeASTParser.parse_code()` calls).
+- **Syntax Compatibility vs. Semantic Modeling**: `target_python_version` controls **AST grammar acceptance only** via CPython's `ast.parse(..., feature_version=...)` mechanism. It does **not** imply that all runtime or standard-library semantics for that Python release are modeled differently; cost-model, CFG, and call-graph semantics remain governed by the workbench's unified static analyzer model.
 
 ---
 

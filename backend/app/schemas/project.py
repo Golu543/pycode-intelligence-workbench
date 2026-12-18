@@ -164,3 +164,51 @@ class HistoryComparisonResponse(BaseModel):
         "Static analysis comparison. Illustrated metrics represent mathematical and structural "
         "code properties, not runtime benchmark performance or execution speed."
     )
+
+class HistoryTrendsRequest(BaseModel):
+    submission_ids: List[str] = Field(
+        ...,
+        min_length=2,
+        max_length=20,
+        description="Ordered analysis submission IDs to include in the trend.",
+    )
+
+
+class HistoryTrendRun(BaseModel):
+    submission_id: str
+    title: str
+    created_at: datetime
+    schema_version: Optional[str] = None
+    is_legacy: bool = False
+    analysis_status: Optional[str] = None
+    time_complexity: Optional[str] = None
+    space_complexity: Optional[str] = None
+    confidence: Optional[str] = None
+    compatibility_status: str
+    compatibility_reasons: List[str] = Field(default_factory=list)
+
+
+class HistoryTrendPoint(BaseModel):
+    submission_id: str
+    created_at: datetime
+    value: Optional[float] = None
+    category_value: Optional[str] = None
+    status: Literal["AVAILABLE", "UNAVAILABLE"]
+    reason: Optional[str] = None
+
+
+class HistoryTrendSeries(BaseModel):
+    metric: str
+    label: str
+    metric_group: MetricGroupName
+    unit: Optional[str] = None
+    points: List[HistoryTrendPoint] = Field(default_factory=list)
+
+
+class HistoryTrendsResponse(BaseModel):
+    runs: List[HistoryTrendRun] = Field(default_factory=list)
+    series: List[HistoryTrendSeries] = Field(default_factory=list)
+    disclaimer: str = (
+        "Trends represent static-analysis metrics across saved runs. "
+        "They do not represent runtime benchmark performance."
+    )

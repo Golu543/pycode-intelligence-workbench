@@ -25,7 +25,14 @@ class Settings(BaseSettings):
     # Limits
     MAX_CODE_LENGTH_BYTES: int = 100_000  # ~100KB
     MAX_CODE_LINES: int = 3_000
+    # Whole HTTP request body, enforced before JSON decoding. Kept well above
+    # MAX_CODE_LENGTH_BYTES because JSON escaping can expand the source text.
+    MAX_REQUEST_BODY_BYTES: int = 1_048_576  # 1 MiB
     MAX_BRACKET_NESTING: int = 128
+
+    # Optional default target Python syntax version ('major.minor', e.g. '3.11').
+    # When None, SafeASTParser uses the active backend interpreter version.
+    DEFAULT_TARGET_PYTHON_VERSION: Optional[str] = None
 
     # ------------------------------------------------------------------
     # Authentication and authorization

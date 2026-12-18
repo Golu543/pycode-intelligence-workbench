@@ -1263,7 +1263,11 @@ class RecursionAnalyzer:
         is_redirected: bool = False
         is_uncertain: bool = False
 
-        builtins_tracked = ("len", "id", "type", "print", "range")
+        builtins_tracked = (
+            "len", "id", "type", "print", "range",
+            "list", "dict", "set", "sorted",
+            "tuple", "frozenset", "str", "bytes", "bytearray",
+        )
 
         # 1. Inspect module-level imports and assignments if module AST is available
         if module_node and isinstance(module_node, ast.Module):

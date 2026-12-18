@@ -1,9 +1,13 @@
 import ast
 import io
 import tokenize
-from typing import Optional, Tuple
+from typing import Optional, Tuple, Union
 from app.schemas.analysis import SyntaxErrorInfo
 from app.core.config import settings
+from app.core.python_version import (
+    MIN_TARGET_PYTHON_VERSION,
+    validate_target_python_version,
+)
 
 _OPEN_DELIMITERS = {"(": ")", "[": "]", "{": "}"}
 _CLOSE_DELIMITERS = {")", "]", "}"}
@@ -208,7 +212,20 @@ class SafeASTParser:
         return SafeASTParser._scan_nesting(code, max_nesting)
 
     @staticmethod
-    def parse_code(code: str) -> Tuple[Optional[ast.AST], Optional[SyntaxErrorInfo]]:
+    def parse_code(
+        code: str,
+        target_python_version: Optional[Union[str, Tuple[int, int]]] = None,
+    ) -> Tuple[Optional[ast.AST], Optional[SyntaxErrorInfo]]:
+        try:
+            feature_version = validate_target_python_version(target_python_version)
+        except ValueError as e:
+            return None, SyntaxErrorInfo(
+                line=1,
+                column=1,
+                message=str(e),
+                snippet=None,
+            )
+
         # Tier 1: Pre-parse source boundary checks
         try:
             encoded = code.encode("utf-8")
@@ -245,7 +262,7 @@ class SafeASTParser:
 
         # Tier 2: Parser-stage execution with recoverable exception handling
         try:
-            tree = ast.parse(code)
+            tree = ast.parse(code, feature_version=feature_version)
             
             # Tier 3: Post-parse AST validation using strictly bounded iterative traversal
             # (Prevents recursive call stack exhaustion when inspecting deep trees)

@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach, vi } from "vitest";
-import { deleteHistoryItem, getHistory } from "./api";
+import { deleteHistoryItem, getHistory, getHistoryTrends } from "./api";
 
 function mockFetch(response: Response) {
   const fetchMock = vi.fn().mockResolvedValue(response);
@@ -131,5 +131,104 @@ describe("deleteHistoryItem", () => {
     vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new TypeError("Failed to fetch")));
 
     await expect(deleteHistoryItem("abc")).rejects.toThrow("Failed to fetch");
+  });
+});
+
+
+describe("getHistoryTrends", () => {
+  const payload = {
+    runs: [
+      {
+        submission_id: "run-1",
+        title: "First run",
+        created_at: "2026-12-08T10:00:00Z",
+        is_legacy: false,
+        compatibility_status: "COMPATIBLE",
+        compatibility_reasons: [],
+      },
+      {
+        submission_id: "run-2",
+        title: "Second run",
+        created_at: "2026-12-09T10:00:00Z",
+        is_legacy: false,
+        compatibility_status: "COMPATIBLE",
+        compatibility_reasons: [],
+      },
+    ],
+    series: [],
+    disclaimer: "Static-analysis trends only.",
+  };
+
+  it("sends all selected run IDs in a POST request", async () => {
+    const fetchMock = mockFetch(
+      new Response(JSON.stringify(payload), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      })
+    );
+
+    await expect(
+      getHistoryTrends(["run-1", "run-2"])
+    ).resolves.toEqual(payload);
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchMock.mock.calls[0];
+
+    expect(String(url)).toMatch(/\/history\/trends$/);
+    expect(init).toMatchObject({
+      method: "POST",
+      body: JSON.stringify({ submission_ids: ["run-1", "run-2"] }),
+    });
+  });
+
+  it("supports more than two selected runs", async () => {
+    const fetchMock = mockFetch(
+      new Response(JSON.stringify(payload), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      })
+    );
+
+    await getHistoryTrends(["run-1", "run-2", "run-3"]);
+
+    const [, init] = fetchMock.mock.calls[0];
+    expect(JSON.parse(String(init?.body))).toEqual({
+      submission_ids: ["run-1", "run-2", "run-3"],
+    });
+  });
+
+  it("rejects fewer than two or more than twenty run IDs", async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+
+    await expect(getHistoryTrends(["run-1"])).rejects.toThrow(
+      "Select between 2 and 20 analysis runs."
+    );
+    await expect(
+      getHistoryTrends(Array.from({ length: 21 }, (_, index) => `run-${index}`))
+    ).rejects.toThrow("Select between 2 and 20 analysis runs.");
+
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("throws the server detail when trend loading fails", async () => {
+    mockFetch(
+      new Response(JSON.stringify({ detail: "Analysis run not found." }), {
+        status: 404,
+        headers: { "Content-Type": "application/json" },
+      })
+    );
+
+    await expect(getHistoryTrends(["run-1", "run-2"])).rejects.toThrow(
+      "Analysis run not found."
+    );
+  });
+
+  it("throws an authentication error for unauthorized requests", async () => {
+    mockFetch(new Response("Unauthorized", { status: 401 }));
+
+    await expect(getHistoryTrends(["run-1", "run-2"])).rejects.toThrow(
+      "Sign in to view historical trends."
+    );
   });
 });

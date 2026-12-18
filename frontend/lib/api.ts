@@ -5,6 +5,8 @@ import {
   HistoryDetail,
   HistoryComparisonResponse,
   HistoryDeleteOutcome,
+  HistoryTrendsRequest,
+  HistoryTrendsResponse,
 } from "@/types/analysis";
 import { authHeaders } from "@/lib/auth";
 
@@ -154,6 +156,32 @@ export async function compareHistory(
 
   if (!response.ok) {
     const detail = await readErrorDetail(response, "Failed to compare runs");
+    throw new Error(detail);
+  }
+
+  return response.json();
+}
+
+export async function getHistoryTrends(
+  submissionIds: string[]
+): Promise<HistoryTrendsResponse> {
+  if (submissionIds.length < 2 || submissionIds.length > 20) {
+    throw new Error("Select between 2 and 20 analysis runs.");
+  }
+
+  const request: HistoryTrendsRequest = { submission_ids: submissionIds };
+  const response = await fetch(`${API_BASE}/history/trends`, {
+    method: "POST",
+    headers: await jsonHeaders(),
+    body: JSON.stringify(request),
+  });
+
+  if (response.status === 401) {
+    throw new AuthenticationRequiredError("Sign in to view historical trends.");
+  }
+
+  if (!response.ok) {
+    const detail = await readErrorDetail(response, "Failed to load history trends");
     throw new Error(detail);
   }
 

@@ -81,8 +81,16 @@ def test_dangling_submission_id_is_rejected():
             conn.execute(insert(AnalysisResult).values(**_analysis_row("missing-submission")))
 
 
+def test_null_submission_id_is_rejected():
+    with pytest.raises(IntegrityError, match="NOT NULL constraint failed"):
+        with engine.begin() as conn:
+            row = _analysis_row("null-submission")
+            row["submission_id"] = None
+            conn.execute(insert(AnalysisResult).values(**row))
+
+
 def test_null_foreign_keys_remain_allowed():
-    # The FK columns are nullable; NULL must still be accepted with enforcement on.
+    # Nullable FK columns (such as CodeSubmission.project_id) still accept NULL with enforcement on.
     with engine.begin() as conn:
         conn.execute(insert(CodeSubmission).values(id="standalone", project_id=None, code="x = 1\n"))
         conn.execute(insert(AnalysisResult).values(**_analysis_row("standalone")))

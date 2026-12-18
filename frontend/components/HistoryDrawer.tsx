@@ -1,8 +1,8 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
-import { HistoryItem, HistoryComparisonResponse, HistoryFilters } from "@/types/analysis";
-import { getHistory, compareHistory, deleteHistoryItem } from "@/lib/api";
+import { HistoryItem, HistoryComparisonResponse, HistoryFilters, HistoryTrendsResponse } from "@/types/analysis";
+import { getHistory, compareHistory, getHistoryTrends, deleteHistoryItem } from "@/lib/api";
 import {
   History,
   X,
@@ -16,8 +16,10 @@ import {
   Loader2,
   CheckCircle2,
   Info,
+  TrendingUp,
 } from "lucide-react";
 import { CompareModal } from "@/components/CompareModal";
+import { HistoryTrendsModal } from "@/components/HistoryTrendsModal";
 
 interface HistoryDrawerProps {
   isOpen: boolean;
@@ -48,6 +50,13 @@ export const HistoryDrawer: React.FC<HistoryDrawerProps> = ({
   const [comparisonData, setComparisonData] = useState<HistoryComparisonResponse | null>(null);
   const [isComparing, setIsComparing] = useState(false);
   const [compareError, setCompareError] = useState<string | null>(null);
+
+  // Multi-run trend state
+  const [isTrendsModalOpen, setIsTrendsModalOpen] = useState(false);
+  const [trendsData, setTrendsData] = useState<HistoryTrendsResponse | null>(null);
+  const [isLoadingTrends, setIsLoadingTrends] = useState(false);
+  const [trendsError, setTrendsError] = useState<string | null>(null);
+  const [selectionLimitReached, setSelectionLimitReached] = useState(false);
 
   // Delete workflow state. A record leaves the list only after the API confirms it is gone.
   const [confirmingDeleteId, setConfirmingDeleteId] = useState<string | null>(null);
@@ -129,13 +138,33 @@ export const HistoryDrawer: React.FC<HistoryDrawerProps> = ({
   }, [isOpen, loadHistory]);
 
   const toggleSelectRun = (submissionId: string) => {
+    setSelectionLimitReached(false);
+
     if (selectedIds.includes(submissionId)) {
-      setSelectedIds(selectedIds.filter((id) => id !== submissionId));
-    } else if (selectedIds.length < 2) {
-      setSelectedIds([...selectedIds, submissionId]);
+      setSelectedIds((ids) => ids.filter((id) => id !== submissionId));
+    } else if (selectedIds.length < 20) {
+      setSelectedIds((ids) => [...ids, submissionId]);
     } else {
-      // Replace the target run (second selection)
-      setSelectedIds([selectedIds[0], submissionId]);
+      setSelectionLimitReached(true);
+    }
+  };
+
+  const handleRunTrends = async () => {
+    if (selectedIds.length < 2 || selectedIds.length > 20) return;
+
+    setIsLoadingTrends(true);
+    setTrendsError(null);
+    setTrendsData(null);
+    setIsTrendsModalOpen(true);
+
+    try {
+      const result = await getHistoryTrends(selectedIds);
+      setTrendsData(result);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : "Failed to load historical trends";
+      setTrendsError(msg);
+    } finally {
+      setIsLoadingTrends(false);
     }
   };
 
@@ -256,16 +285,17 @@ export const HistoryDrawer: React.FC<HistoryDrawerProps> = ({
                   {selectedIds.length === 0
                     ? "Select 2 runs to compare"
                     : selectedIds.length === 1
-                    ? "Select target run"
-                    : "2 runs selected"}
+                    ? "Select at least one more run"
+                    : `${selectedIds.length} runs selected`}
                 </p>
                 <p className="text-[11px] text-zinc-500">
-                  {selectedIds.length === 0
-                    ? "1st click is Base, 2nd is Target"
-                    : selectedIds.length === 1
-                    ? "Base selected. Click another for Target"
-                    : "Ready to inspect metric diffs"}
+                  Select 2?20 runs to compare or view metric trends.
                 </p>
+                {selectionLimitReached && (
+                  <p role="alert" className="text-[11px] text-amber-400 mt-1">
+                    Maximum 20 runs can be selected.
+                  </p>
+                )}
               </div>
               <div className="flex items-center gap-2">
                 {selectedIds.length > 0 && (
@@ -283,6 +313,14 @@ export const HistoryDrawer: React.FC<HistoryDrawerProps> = ({
                 >
                   <GitCompare className="w-3.5 h-3.5" />
                   <span>{isComparing ? "Comparing..." : "Compare"}</span>
+                </button>
+                <button
+                  onClick={() => void handleRunTrends()}
+                  disabled={selectedIds.length < 2 || selectedIds.length > 20 || isLoadingTrends}
+                  className="px-2.5 py-1 text-xs font-medium bg-blue-600 hover:bg-blue-500 disabled:opacity-40 disabled:hover:bg-blue-600 text-white rounded flex items-center gap-1.5 transition"
+                >
+                  <TrendingUp className="w-3.5 h-3.5" />
+                  <span>{isLoadingTrends ? "Loading..." : "View Trends"}</span>
                 </button>
               </div>
             </div>
@@ -476,9 +514,10 @@ export const HistoryDrawer: React.FC<HistoryDrawerProps> = ({
               </div>
             ) : (
               historyItems.map((item) => {
-                const isBase = selectedIds[0] === item.submission_id;
-                const isTarget = selectedIds[1] === item.submission_id;
-                const isSelected = isBase || isTarget;
+                const selectionIndex = selectedIds.indexOf(item.submission_id);
+                const isBase = selectionIndex === 0;
+                const isTarget = selectionIndex === 1;
+                const isSelected = selectionIndex !== -1;
                 const isConfirmingDelete = confirmingDeleteId === item.submission_id;
                 const isDeleting = deletingId === item.submission_id;
                 const rowDeleteError =
@@ -503,7 +542,9 @@ export const HistoryDrawer: React.FC<HistoryDrawerProps> = ({
                       isSelected
                         ? isBase
                           ? "border-emerald-500/80 bg-emerald-950/10"
-                          : "border-blue-500/80 bg-blue-950/10"
+                          : isTarget
+                          ? "border-blue-500/80 bg-blue-950/10"
+                          : "border-violet-500/70 bg-violet-950/10"
                         : "border-zinc-800 hover:border-zinc-700"
                     }`}
                   >
@@ -514,7 +555,11 @@ export const HistoryDrawer: React.FC<HistoryDrawerProps> = ({
                             {isSelected ? (
                               <CheckSquare
                                 className={`w-4 h-4 ${
-                                  isBase ? "text-emerald-400" : "text-blue-400"
+                                  isBase
+                                    ? "text-emerald-400"
+                                    : isTarget
+                                    ? "text-blue-400"
+                                    : "text-violet-400"
                                 }`}
                               />
                             ) : (
@@ -536,6 +581,11 @@ export const HistoryDrawer: React.FC<HistoryDrawerProps> = ({
                         {isTarget && (
                           <span className="text-[10px] font-medium font-mono px-1.5 py-0.5 rounded bg-blue-500/20 text-blue-300 border border-blue-500/40">
                             TARGET
+                          </span>
+                        )}
+                        {selectionIndex > 1 && (
+                          <span className="text-[10px] font-medium font-mono px-1.5 py-0.5 rounded bg-violet-500/20 text-violet-300 border border-violet-500/40">
+                            RUN {selectionIndex + 1}
                           </span>
                         )}
                         <span className="text-[11px] font-mono px-2 py-0.5 rounded bg-zinc-800 text-zinc-300 border border-zinc-700/60">
@@ -681,6 +731,14 @@ export const HistoryDrawer: React.FC<HistoryDrawerProps> = ({
         comparison={comparisonData}
         isLoading={isComparing}
         error={compareError}
+      />
+
+      <HistoryTrendsModal
+        isOpen={isTrendsModalOpen}
+        onClose={() => setIsTrendsModalOpen(false)}
+        trends={trendsData}
+        isLoading={isLoadingTrends}
+        error={trendsError}
       />
     </>
   );

@@ -231,6 +231,61 @@ def test_comparison_is_scoped_to_the_authenticated_owner(
     assert own.status_code == 200
 
 
+def test_owner_can_list_view_and_compare_while_other_user_is_denied(
+    client: TestClient, user_a_headers, user_b_headers
+):
+    first_id = _create_submission(client, user_a_headers, "Owner First")
+    second_id = _create_submission(client, user_a_headers, "Owner Second")
+
+    # Owner can list both records with real titles and code snippets.
+    owner_list = history_items(client, user_a_headers)
+    assert {item["submission_id"] for item in owner_list} == {first_id, second_id}
+    assert {item["title"] for item in owner_list} == {"Owner First", "Owner Second"}
+    assert all("def add" in item["code_snippet"] for item in owner_list)
+
+    # Owner can view detail for their records.
+    owner_detail = client.get(f"/api/history/{first_id}", headers=user_a_headers)
+    assert owner_detail.status_code == 200
+    assert owner_detail.json()["submission_id"] == first_id
+    assert owner_detail.json()["title"] == "Owner First"
+    assert owner_detail.json()["code"] == SAMPLE_CODE
+
+    # Owner can compare two distinct records via both POST and GET.
+    post_compare = client.post(
+        "/api/history/compare",
+        json={"base_submission_id": first_id, "target_submission_id": second_id},
+        headers=user_a_headers,
+    )
+    assert post_compare.status_code == 200
+    assert post_compare.json()["base_id"] == first_id
+    assert post_compare.json()["target_id"] == second_id
+
+    get_compare = client.get(
+        f"/api/history/compare?base_id={first_id}&target_id={second_id}",
+        headers=user_a_headers,
+    )
+    assert get_compare.status_code == 200
+
+    # Another user cannot list, view, or compare User A's records.
+    assert history_items(client, user_b_headers) == []
+    assert client.get(f"/api/history/{first_id}", headers=user_b_headers).status_code == 404
+    assert (
+        client.post(
+            "/api/history/compare",
+            json={"base_submission_id": first_id, "target_submission_id": second_id},
+            headers=user_b_headers,
+        ).status_code
+        == 404
+    )
+    assert (
+        client.get(
+            f"/api/history/compare?base_id={first_id}&target_id={second_id}",
+            headers=user_b_headers,
+        ).status_code
+        == 404
+    )
+
+
 # ---------------------------------------------------------------------------
 # Project ownership
 # ---------------------------------------------------------------------------
