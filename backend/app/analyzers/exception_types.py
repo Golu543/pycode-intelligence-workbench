@@ -3,6 +3,27 @@
 import ast
 import builtins
 from collections import defaultdict
+from dataclasses import dataclass
+from typing import Optional, Tuple
+
+
+@dataclass(frozen=True)
+class ExceptionComposition:
+    """Static description of one raised exception or an ExceptionGroup tree.
+
+    ``ancestors`` is the resolved class ancestry tuple. ``children`` is None for a
+    single exception and a tuple for an exception group. ``unknown_children`` marks
+    a group whose members could not be resolved statically. No user class is
+    instantiated or executed.
+    """
+
+    ancestors: tuple
+    children: Optional[Tuple["ExceptionComposition", ...]] = None
+    unknown_children: bool = False
+
+    @property
+    def is_group(self) -> bool:
+        return self.children is not None
 
 
 # These are trusted interpreter classes. No object from the analyzed program is loaded.
@@ -143,3 +164,62 @@ class ExceptionTypes:
         if cls is None:
             return None
         return tuple(base for base in cls.__mro__ if issubclass(base, BaseException)), cls.__name__ in _SIMPLE_CONSTRUCTORS
+
+    @staticmethod
+    def _is_group_ancestry(ancestors: tuple) -> bool:
+        group_base = getattr(builtins, "BaseExceptionGroup", None)
+        return group_base is not None and any(
+            isinstance(item, type) and issubclass(item, group_base)
+            for item in ancestors
+        )
+
+    def resolve_handler_types(self, handler, scope) -> Tuple[bool, Optional[list]]:
+        """Resolve an except/except* handler type list.
+
+        Returns ``(resolved, identities)``. ``resolved`` is False when any type
+        expression is unresolved. ``identities`` is None for a catch-all handler.
+        """
+        if handler.type is None:
+            return True, None
+        expressions = handler.type.elts if isinstance(handler.type, ast.Tuple) else [handler.type]
+        candidates = [self.resolve(expression, scope, handler.lineno) for expression in expressions]
+        if any(candidate is None for candidate in candidates):
+            return False, None
+        return True, [candidate[0][0] for candidate in candidates]
+
+    def resolve_composition(self, expression, scope, lineno) -> Optional[ExceptionComposition]:
+        """Resolve a raised expression into a static composition tree.
+
+        Supports simple built-in/user exception constructors and literal
+        ``ExceptionGroup``/``BaseExceptionGroup`` calls whose second argument is a
+        list or tuple. Anything else returns None and stays conservative.
+        """
+        if isinstance(expression, ast.Call):
+            group_resolved = self.resolve(expression.func, scope, lineno)
+            if group_resolved is not None and self._is_group_ancestry(group_resolved[0]):
+                ancestors = group_resolved[0]
+                if (
+                    expression.keywords
+                    or len(expression.args) < 2
+                    or not isinstance(expression.args[1], (ast.List, ast.Tuple))
+                ):
+                    return ExceptionComposition(ancestors, children=(), unknown_children=True)
+                children = []
+                unknown = False
+                for element in expression.args[1].elts:
+                    child = self.resolve_composition(element, scope, lineno)
+                    if child is None:
+                        unknown = True
+                    else:
+                        children.append(child)
+                return ExceptionComposition(ancestors, tuple(children), unknown_children=unknown)
+            if expression.keywords or not all(isinstance(arg, ast.Constant) for arg in expression.args):
+                return None
+            resolved = self.resolve(expression.func, scope, lineno)
+            if resolved is not None and resolved[1]:
+                return ExceptionComposition(resolved[0])
+            return None
+        resolved = self.resolve(expression, scope, lineno)
+        if resolved is not None and resolved[1]:
+            return ExceptionComposition(resolved[0])
+        return None
