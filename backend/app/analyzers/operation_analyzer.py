@@ -1369,24 +1369,37 @@ class OperationAnalyzer:
         module_tree: Optional[ast.Module] = None,
         shadowed_names: Optional[Set[str]] = None,
     ):
-        # 1. Identify all nodes located inside loops of this scope
-        loop_nodes: Set[int] = set()
-        for node in walk(body):
+        # 1. Identify all nodes located inside loops of this scope and their depth.
+        nodes = list(walk(body))
+        parents: Dict[int, ast.AST] = {}
+        for parent in nodes:
+            for child in ast.iter_child_nodes(parent):
+                parents[id(child)] = parent
+        loop_depths: Dict[int, int] = {}
+        for node in nodes:
             if isinstance(node, (ast.For, ast.AsyncFor, ast.While)):
-                for stmt in node.body:
-                    for descendant in walk([stmt]):
-                        loop_nodes.add(id(descendant))
+                loop_targets: List[ast.AST] = list(node.body)
                 if isinstance(node, ast.While):
-                    for descendant in walk([node.test]):
-                        loop_nodes.add(id(descendant))
+                    loop_targets.append(node.test)
+                for target in loop_targets:
+                    for descendant in walk([target]):
+                        depth = 0
+                        current: Optional[ast.AST] = descendant
+                        while current is not None:
+                            if isinstance(current, (ast.For, ast.AsyncFor, ast.While)):
+                                depth += 1
+                            current = parents.get(id(current))
+                        loop_depths[id(descendant)] = max(
+                            loop_depths.get(id(descendant), 0), max(1, depth)
+                        )
 
         # 2. Local type inference over this scope's own statements only
-        self._analyze_scope_operations(body, loop_nodes, report, walk, scope_node, module_tree, shadowed_names=shadowed_names)
+        self._analyze_scope_operations(body, loop_depths, report, walk, scope_node, module_tree, shadowed_names=shadowed_names)
 
     def _analyze_scope_operations(
         self,
         statements: List[ast.stmt],
-        loop_nodes: Set[int],
+        loop_nodes: Dict[int, int],
         report: OperationReport,
         walk: Walker = iter_execution_nodes,
         tree: Optional[ast.AST] = None,
@@ -1401,8 +1414,10 @@ class OperationAnalyzer:
             # Nested def/class bodies are deferred: only their definition-time
             # expressions (decorators, defaults, bases) run in this scope.
             for child in walk([node]):
-                in_loop = id(child) in loop_nodes
+                loop_depth = loop_nodes.get(id(child), 0)
+                in_loop = loop_depth > 0
                 lineno = getattr(child, "lineno", 0)
+                column = getattr(child, "col_offset", 0) + 1
 
                 # Slicing detection: lst[1:], s[:k]
                 if isinstance(child, ast.Subscript) and isinstance(child.slice, ast.Slice):
@@ -1410,7 +1425,10 @@ class OperationAnalyzer:
                         "name": "slice",
                         "cost": "O(k)",
                         "line": lineno,
-                        "in_loop": in_loop
+                        "column": column,
+                        "in_loop": in_loop,
+                        "loop_depth": loop_depth,
+                        "basis": "Slice syntax on a subscript; built-in sequence slicing is modeled as copying up to k elements.",
                     })
                     if in_loop:
                         report.has_slice_in_loop = True
@@ -1431,7 +1449,10 @@ class OperationAnalyzer:
                             "name": "list_copy",
                             "cost": "O(n)",
                             "line": lineno,
-                            "in_loop": in_loop
+                            "column": column,
+                            "in_loop": in_loop,
+                            "loop_depth": loop_depth,
+                            "basis": "Named list/copy operation detected by the operation scan.",
                         })
 
                     elif func_name in ("sorted", "sort"):
@@ -1440,7 +1461,10 @@ class OperationAnalyzer:
                             "name": func_name,
                             "cost": "O(n log n)",
                             "line": lineno,
-                            "in_loop": in_loop
+                            "column": column,
+                            "in_loop": in_loop,
+                            "loop_depth": loop_depth,
+                            "basis": "Named sorting operation detected by the operation scan.",
                         })
                         if in_loop:
                             report.has_repeated_sort_in_loop = True
@@ -1470,7 +1494,10 @@ class OperationAnalyzer:
                             "name": func_name,
                             "cost": "O(n)",
                             "line": lineno,
-                            "in_loop": in_loop
+                            "column": column,
+                            "in_loop": in_loop,
+                            "loop_depth": loop_depth,
+                            "basis": "Named aggregation operation detected by the operation scan.",
                         })
 
                 # Membership test: 'x in lst'
@@ -1480,16 +1507,25 @@ class OperationAnalyzer:
                             comparator = child.comparators[idx] if idx < len(child.comparators) else None
                             comp_type = LocalTypeInference.infer_expr_type(comparator, env_map)
                             is_list_or_unknown = comp_type not in ("set", "dict")
+                            basis = f"Local type inference classified the container as '{comp_type}'."
                             if isinstance(comparator, ast.Name):
                                 cname = comparator.id.lower()
                                 if "set" in cname or "dict" in cname or "map" in cname:
+                                    if is_list_or_unknown:
+                                        basis = (
+                                            f"No proven container type; the name '{comparator.id}' "
+                                            "heuristically suggests a set/dict for O(1) membership."
+                                        )
                                     is_list_or_unknown = False
 
                             report.operations.append({
                                 "name": "membership",
                                 "cost": "O(1)" if not is_list_or_unknown else "O(n)",
                                 "line": lineno,
-                                "in_loop": in_loop
+                                "column": column,
+                                "in_loop": in_loop,
+                                "loop_depth": loop_depth,
+                                "basis": basis,
                             })
                             if in_loop and is_list_or_unknown:
                                 report.has_linear_search_in_loop = True

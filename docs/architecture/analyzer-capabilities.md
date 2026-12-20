@@ -336,6 +336,39 @@ The same resolution applies inside a deferred lambda body (§7, above). A lambda
 4. **String Concatenation in Loop**: `+=` on an immutable string inside a loop produces quadratic reallocation; suggests `str.join()`.
 5. **2D Matrix Allocation**: Nested list comprehensions (e.g. `[[0]*n for _ in range(n)]`) allocate $O(n^2)$ auxiliary space.
 
+**Receiver-aware string calls.** For a direct call on a statically established built-in
+`str`, the composer models this subset (CPython-style upper bounds, not tight bounds):
+
+| Operations | Time upper bound | Auxiliary/output storage upper bounds |
+| --- | --- | --- |
+| `find`, `rfind` | `O(s*p)` | `O(p)` temporary widening; scalar output |
+| `split`, `rsplit`, `partition`, `rpartition` | `O(s*p)`; whitespace splitting `O(s)` | `O(p)` temporary widening for a supplied separator; `O(s)` output |
+| `replace` | `O(s*p + s*r)` | `O(p + s*r)` temporary Unicode normalization; `O(s*r)` output |
+| `join` | `O(k + t + k*s)` | `O(t + k*s)` output; `O(k)` temporary storage for iteration over a string, otherwise constant for a built-in list/tuple |
+
+Here `s` is the receiver length, `p` the needle/separator length, `r` the replacement
+length, `k` the number of joined items, and `t` their total text length. Dimensions
+denote one plus length/count, so empty input is covered; a string literal or
+fixed literal cardinality is constant. Replacement may copy up to `s` matches
+even for an empty old substring. For example, a two-level loop with both loops
+bounded by `n` multiplies *both* terms of `replace` by `n²`. If an explicit loop symbol
+would be confused with a string size, the total stays partial.
+See [CPython's Unicode implementation](https://github.com/python/cpython/blob/3.13/Objects/unicodeobject.c)
+for width conversions and allocation details.
+
+Literals and agreeing local bindings supply receiver evidence. An unshadowed
+built-in annotation is a conditional contract, not a runtime guarantee; a
+source class with an unproven or non-`object` base prevents using such an
+assumption. Unknown, shadowed, inconsistently rebound, or custom receivers
+are not classified by spelling. More complex index/count expressions,
+user-defined string conversions, unproven iterables, and arbitrary unpacking remain unresolved. Literal
+list/tuple inputs to `join` must have established string items; for proven
+built-in list/tuple inputs the bound is conditional on a successful string
+join. The model does not infer the size accumulated by arbitrarily retaining
+results across calls or loops, and does not add new slicing or recurrence rules.
+Directly returned results are recorded as output, while other call results
+contribute to the existing peak live-heap estimate.
+
 ---
 
 ## 8. Interprocedural Cost Composition

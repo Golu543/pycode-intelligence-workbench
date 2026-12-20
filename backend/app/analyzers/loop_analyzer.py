@@ -28,10 +28,12 @@ class LoopInfo:
         is_dependent_on_outer: bool = False,
         dependent_degree: float = 1.0,
         has_break: bool = False,
+        column: int = 0,
     ):
         self.loop_id = loop_id
         self.loop_type = loop_type
         self.lineno = lineno
+        self.column = column
         self.depth = depth
         self.parent_id = parent_id
         self.variable = variable
@@ -52,6 +54,7 @@ class LoopInfo:
             "loop_id": self.loop_id,
             "type": self.loop_type,
             "lineno": self.lineno,
+            "column": self.column,
             "depth": self.depth,
             "parent_id": self.parent_id,
             "variable": self.variable,
@@ -233,6 +236,7 @@ class LoopAnalyzer:
             loop_type="async_for",
             lineno=lineno,
             depth=depth,
+            column=getattr(node, "col_offset", 0) + 1,
             parent_id=parent.loop_id if parent else None,
             variable=var_name,
             iterable_str=iterable_str,
@@ -268,6 +272,7 @@ class LoopAnalyzer:
             loop_type="for",
             lineno=lineno,
             depth=depth,
+            column=getattr(node, "col_offset", 0) + 1,
             parent_id=parent.loop_id if parent else None,
             variable=var_name,
             iterable_str=iterable_str,
@@ -787,6 +792,7 @@ class LoopAnalyzer:
             loop_type="while",
             lineno=lineno,
             depth=depth,
+            column=getattr(node, "col_offset", 0) + 1,
             parent_id=parent.loop_id if parent else None,
             variable=var_modified,
             iterable_str=cond_str,

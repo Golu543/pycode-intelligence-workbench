@@ -101,16 +101,17 @@ export function validateWorkflowContent(file, content, filePath = path.join(WORK
 
   // 1e. Check PR summary workflow is isolated from PR intake and retains required permissions
   if (file === 'pull-request-summary.yml') {
-    const hasPullRequestsRead = /pull-requests:\s*read/.test(content);
+    const hasPullRequestsWrite = /pull-requests:\s*write/.test(content);
     const hasIssuesWrite = /issues:\s*write/.test(content);
     const hasActionsRead = /actions:\s*read/.test(content);
+    const hasContentsRead = /contents:\s*read/.test(content);
     const runsSummaryScript = content.includes('node .github/scripts/pr-summary.mjs');
     const coupledToIntake = content.includes('pr-intake.mjs');
 
-    if (hasPullRequestsRead && hasIssuesWrite && hasActionsRead && runsSummaryScript && !coupledToIntake) {
+    if (hasPullRequestsWrite && !hasIssuesWrite && hasActionsRead && hasContentsRead && runsSummaryScript && !coupledToIntake) {
       logs.push(`  ✔ Isolated CI summary contract verified (decoupled from pr-intake.mjs, least-privilege permissions)`);
     } else {
-      errors.push(`  ❌ pull-request-summary.yml must run pr-summary.mjs independently of pr-intake.mjs with actions: read, issues: write, and pull-requests: read!`);
+      errors.push(`  ❌ pull-request-summary.yml must run pr-summary.mjs independently of pr-intake.mjs with contents: read, actions: read, and pull-requests: write, without issues: write!`);
     }
   }
 

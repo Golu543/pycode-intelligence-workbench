@@ -206,6 +206,16 @@ The root response contract is `AnalyzeResponse` in `backend/app/schemas/analysis
 | `scope_metrics` | `List[UnifiedScopeMetrics]` | Default: `[]` | Canonical inventory of per-scope metrics (cyclomatic, structural, Halstead) in lexical preorder. |
 | `project_metrics` | `Optional[ProjectMetricsSummary]` | Optional (`None`) | Project-wide summary aggregating procedural averages, diagnostic counts, and 5D statistical correlations. |
 
+### 5.8 Structured Cost Evidence (Issue #209)
+
+| Field Name | Type | Optional / Default | Description |
+|---|---|---|---|
+| `cost_evidence` | `List[CostEvidence]` | Default: `[]` | Bounded per-operation evidence inventory linking operations to source locations, per-operation bounds, loop multipliers, composition and limitations. |
+| `cost_evidence_schema_version` | `str` | Default: `"1.0"` | Version of the `CostEvidence` schema. |
+| `cost_evidence_truncated` | `bool` | Default: `false` | `true` when the inventory reached the 200-record cap and additional operations were omitted. |
+
+The headline scope's records are listed first. Each record has `source_kind` equal to `proven_builtin`, `resolved_user_function`, `inferred`, or `unresolved`. Strings are clipped to 280 characters and lists to 8 entries, so the inventory cannot grow with unbounded AST text. `complexity_reasoning` keeps the existing explanation and appends a cross-reference to the headline scope's evidence count and schema version when records exist. Older consumers can ignore the new fields; historical responses and syntax-error responses default to an empty list.
+
 ---
 
 ## 6. Nested Response Models
@@ -461,6 +471,35 @@ The correlation engine (`backend/app/analyzers/correlation_engine.py`) computes 
 - **Insufficient Sample Size (`INSUFFICIENT_SAMPLE`)**: If the eligible sample size is less than 3 ($n < 3$), Pearson $r$ and Spearman $\rho$ are set to `null`, and `status` is set to `"INSUFFICIENT_SAMPLE"`.
 - **Zero Variance (`ZERO_VARIANCE`)**: If variance in either cyclomatic complexity or the target metric is zero across observations, correlation cannot be computed mathematically; coefficients are `null` and `status` is `"ZERO_VARIANCE"`.
 - **Descriptive Nature (`DESCRIPTIVE_ONLY`)**: When $n \ge 3$ and variance is non-zero, coefficients are computed with status `"DESCRIPTIVE_ONLY"`. The report carries an explicit disclaimer that statistical correlation reflects descriptive co-variation only and does not establish causality or predict runtime performance.
+
+### 6.8 `CostEvidence` (`backend/app/schemas/analysis.py`)
+```python
+class CostEvidence(BaseModel):
+    evidence_id: str
+    scope_id: str
+    scope_name: str
+    operation: str
+    operation_kind: Literal[
+        "call", "builtin_operation", "loop", "callback",
+        "recurrence", "allocation", "class_definition",
+    ]
+    source_kind: Literal[
+        "proven_builtin", "resolved_user_function", "inferred", "unresolved",
+    ]
+    line: Optional[int] = None
+    column: Optional[int] = None             # 1-based source column
+    target: Optional[str] = None             # Resolved target or built-in model
+    receiver_evidence: List[str] = []        # Receiver/resolution evidence
+    arguments: List[str] = []                # Bounded argument descriptions
+    operation_bound: str = "Unknown"         # Per-operation modeled bound
+    loop_depth: int = 0
+    loop_multiplier: Optional[str] = None    # e.g. "n" or "n^2"
+    enclosing_loop_id: Optional[str] = None
+    composition: str = ""                    # Contribution to the aggregate bound
+    assumptions: List[str] = []
+    limitations: List[str] = []
+    confidence: Literal["HIGH", "MEDIUM", "LOW", "UNSUPPORTED"] = "HIGH"
+```
 
 ---
 

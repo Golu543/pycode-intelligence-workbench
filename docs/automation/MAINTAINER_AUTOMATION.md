@@ -44,7 +44,7 @@ Welcome Comment                     Run Matrix CI    Welcome + WhatsApp       Up
 | **Pull Request Intake** | `.github/workflows/pull-request-intake.yml` | `pull_request_target: [opened, reopened]`, `workflow_dispatch: [pr_number]` | Independently post PR contributor welcome comment with guidelines, next steps, and official WhatsApp invitation | `contents: read`, `issues: write`, `pull-requests: read` |
 | **Pull Request Labeler** | `.github/workflows/pull-request-labeler.yml` | `workflow_call: [pr_number]`, `workflow_dispatch: [pr_number]` | Declaratively label changed file categories (`.github/labeler.yml`) and propagate allowlisted linked-issue labels (`wocs`, `bug`, `enhancement`, `documentation`, `accessibility`) | `contents: read`, `issues: write`, `pull-requests: read` |
 | **Pull Request Policy** | `.github/workflows/pull-request-policy.yml` | `pull_request_target: [opened, synchronize, reopened, edited, ready_for_review, labeled, unlabeled]`, `workflow_dispatch: [pr_number, run_labeler]` | Deterministically run `label-pr` (`pull-request-labeler.yml`) before `validate-policy`, then enforce branch target, issue linkage, assignment, AI disclosure, and WOCS labels | Top-level: `contents: read`, `pull-requests: read`, `issues: write`; `validate-policy` job narrows to `issues: read` |
-| **Pull Request Summary** | `.github/workflows/pull-request-summary.yml` | `workflow_run: [completed]` on `Pull Request CI` | Post/update consolidated CI summary comment using SHA-verified PR resolution (supports both same-repo and fork PRs; decoupled from PR onboarding) | `pull-requests: read`, `issues: write`, `actions: read`, `contents: read` |
+| **Pull Request Summary** | `.github/workflows/pull-request-summary.yml` | `workflow_run: [completed]` on `Pull Request CI` | Post/update consolidated CI summary comment using SHA-verified PR resolution (supports both same-repo and fork PRs; decoupled from PR onboarding) | `contents: read`, `actions: read`, `pull-requests: write` |
 
 ---
 
@@ -199,7 +199,7 @@ Every workflow enforces explicit least-privilege permissions without repository 
 | `pull-request-intake.yml` | `contents: read`, `issues: write`, `pull-requests: read` | Post idempotent onboarding welcome comment on opened/reopened PRs from trusted base branch. |
 | `pull-request-labeler.yml` | `contents: read`, `issues: write`, `pull-requests: read` | Inspect PR files and linked issue via REST API and apply verified category/allowlisted labels additively. |
 | `pull-request-policy.yml` | Top-level: `contents: read`, `pull-requests: read`, `issues: write`; `validate-policy` job: `contents: read`, `pull-requests: read`, `issues: read` | Sequences `label-pr` before read-only `validate-policy`; re-evaluates on manual label changes and `/level` dispatches. |
-| `pull-request-summary.yml` | `contents: read`, `actions: read`, `issues: write`, `pull-requests: read` | Read CI run job conclusions from Actions API, resolve same-repo or fork PR via SHA verification, and post/update the pinned CI summary comment. |
+| `pull-request-summary.yml` | `contents: read`, `actions: read`, `pull-requests: write` | Read CI run job conclusions from Actions API, resolve same-repo or fork PR via SHA verification, and post/update the pinned CI summary comment. |
 
 ---
 

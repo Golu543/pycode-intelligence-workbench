@@ -400,6 +400,9 @@ export default function Home() {
                 confidenceReasons={analysisResult.confidence_reasons}
                 limitations={analysisResult.limitations}
                 unresolvedCalls={analysisResult.unresolved_calls}
+                costEvidence={analysisResult.cost_evidence}
+                costEvidenceTruncated={analysisResult.cost_evidence_truncated}
+                costEvidenceSchemaVersion={analysisResult.cost_evidence_schema_version}
               />
 
               {/* 5. Analyzer & Runtime Provenance */}

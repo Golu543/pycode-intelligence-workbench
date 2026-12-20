@@ -10,9 +10,11 @@ from app.analyzers.complexity_classes import ComplexityClass
 from app.analyzers.function_index import FunctionIndex
 from app.analyzers.call_graph import CallGraph
 from app.analyzers.cost_composer import CostComposer, FunctionCost
+from app.analyzers.cost_evidence import build_cost_evidence
 from app.analyzers.metrics_pipeline import UnifiedMetricsPipeline
 from app.analyzers.provenance import collect_analysis_provenance
 from app.schemas.analysis import (
+    COST_EVIDENCE_SCHEMA_VERSION,
     AnalyzeResponse,
     CodeStatistics,
     CodeStructureData,
@@ -158,6 +160,19 @@ class ComplexityAnalyzer:
         provenance = collect_analysis_provenance(
             target_python_syntax_version=target_python_syntax_version
         )
+        cost_evidence, cost_evidence_truncated = build_cost_evidence(
+            composer, headline_scope_id=chosen_cost.func_id
+        )
+        if cost_evidence:
+            headline_count = sum(
+                1 for record in cost_evidence
+                if record.scope_id == chosen_cost.func_id
+            )
+            reasoning = (
+                f"{reasoning} Structured cost evidence records for this conclusion: "
+                f"{headline_count} (schema {COST_EVIDENCE_SCHEMA_VERSION}"
+                f"{', truncated' if cost_evidence_truncated else ''})."
+            )
 
         return AnalyzeResponse(
             success=(confidence != "UNSUPPORTED"),
@@ -189,6 +204,9 @@ class ComplexityAnalyzer:
             known_space_complexity=known_space_comp,
             unresolved_costs=unresolved_costs,
             unresolved_calls=unresolved_calls,
+            cost_evidence=cost_evidence,
+            cost_evidence_schema_version=COST_EVIDENCE_SCHEMA_VERSION,
+            cost_evidence_truncated=cost_evidence_truncated,
             unsupported_patterns=list(self.structure_analyzer.unsupported_patterns),
             limitations=chosen_cost.limitations,
             call_graph=call_graph.to_dict(),
