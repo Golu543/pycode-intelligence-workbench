@@ -97,6 +97,7 @@ class AnalysisResult(Base):
     optimization_suggestions = Column(JSON, nullable=False)
     comparison_snapshot = Column(JSON, nullable=True)
     provenance = Column(JSON, nullable=True)
+    analysis_snapshot = Column(JSON, nullable=True)
 
     created_at = Column(UTCTimestamp(), default=get_utc_now, nullable=False)
 

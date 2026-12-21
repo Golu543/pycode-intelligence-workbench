@@ -10,7 +10,9 @@ interface ReportModalProps {
   onClose: () => void;
   result: AnalyzeResponse;
   code: string;
+  includeSource: boolean;
   generatedAt: string;
+  fieldPresence: string[];
 }
 
 export const ReportModal: React.FC<ReportModalProps> = ({
@@ -18,7 +20,9 @@ export const ReportModal: React.FC<ReportModalProps> = ({
   onClose,
   result,
   code,
+  includeSource,
   generatedAt,
+  fieldPresence,
 }) => {
   const [copied, setCopied] = useState(false);
 
@@ -84,8 +88,10 @@ ${code}
   const handleDownloadJson = () => {
     const json = serializeAnalysisSnapshot({
       source: code,
+      includeSource,
       analysis: result,
       generatedAt,
+      fieldPresence,
     });
     const blob = new Blob([json], { type: "application/json" });
     const url = URL.createObjectURL(blob);

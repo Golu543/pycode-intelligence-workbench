@@ -33,13 +33,18 @@ async function readErrorDetail(response: Response, fallback: string): Promise<st
   }
 }
 
-export async function analyzeCode(code: string, title?: string): Promise<AnalyzeResponse> {
+export async function analyzeCode(
+  code: string,
+  title?: string,
+  includeSource = false
+): Promise<AnalyzeResponse> {
   const response = await fetch(`${API_BASE}/analyze`, {
     method: "POST",
     headers: await jsonHeaders(),
     body: JSON.stringify({
       code,
       title: title || "Analysis Session",
+      include_source: includeSource,
     }),
   });
 

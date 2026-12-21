@@ -102,7 +102,7 @@ def test_upgrade_enforces_not_null_and_preserves_valid_records(tmp_path):
     finally:
         conn.close()
 
-    upgrade = _run_alembic(db_path, "upgrade", "head")
+    upgrade = _run_alembic(db_path, "upgrade", NOT_NULL_REVISION)
     assert upgrade.returncode == 0, upgrade.stderr
 
     conn = sqlite3.connect(db_path)

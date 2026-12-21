@@ -30,17 +30,20 @@ import {
 
 export default function Home() {
   const [code, setCode] = useState(CODE_EXAMPLES[0].code);
+  const [includeSource, setIncludeSource] = useState(false);
   const [activeTab, setActiveTab] = useState<"chart" | "structure" | "call_graph">("chart");
   const [selectedScopeId, setSelectedScopeId] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [analysisResult, setAnalysisResult] = useState<AnalyzeResponse | null>(null);
   // The exact pair from one analysis: the response, the source it was
-  // produced from, and the timestamp captured once at completion. The
-  // report modal exports this snapshot, never the live editor text.
+  // produced from, and the canonical backend timestamp. The report modal
+  // exports this snapshot, never the live editor text.
   const [analysisSnapshot, setAnalysisSnapshot] = useState<{
     result: AnalyzeResponse;
     code: string;
+    includeSource: boolean;
     generatedAt: string;
+    fieldPresence: string[];
   } | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [isHistoryOpen, setIsHistoryOpen] = useState(false);
@@ -55,7 +58,9 @@ export default function Home() {
   // are set together on analyze/restore and cleared together on reset).
   // When the editor no longer matches it, the dashboard is marked stale.
   const isResultStale =
-    analysisResult !== null && isAnalysisStale(analysisSnapshot?.code, code);
+    analysisResult !== null &&
+    (isAnalysisStale(analysisSnapshot?.code, code) ||
+      analysisSnapshot?.includeSource !== includeSource);
 
   // Verify backend health on mount
   useEffect(() => {
@@ -86,12 +91,17 @@ export default function Home() {
     setErrorMessage(null);
 
     try {
-      const res = await analyzeCode(code);
+      const res = await analyzeCode(code, undefined, includeSource);
+      if (!res.generated_at || !Array.isArray(res.field_presence)) {
+        throw new Error("Analysis response is missing export metadata.");
+      }
       setAnalysisResult(res);
       setAnalysisSnapshot({
         result: res,
         code,
-        generatedAt: new Date().toISOString(),
+        includeSource,
+        generatedAt: res.generated_at,
+        fieldPresence: res.field_presence,
       });
       if (!res.success && res.error) {
         setErrorMessage(
@@ -123,32 +133,65 @@ export default function Home() {
       setIsLoading(true);
       const detail = await getHistoryDetail(submissionId);
       setCode(detail.code);
-      // Construct analyze response from history detail
-      const restoredResult: AnalyzeResponse = {
-        success: true,
-        time_complexity: detail.time_complexity,
-        space_complexity: detail.space_complexity,
-        confidence: detail.confidence as AnalyzeResponse["confidence"],
-        complexity_reasoning: detail.complexity_reasoning,
-        statistics: detail.statistics,
-        structure: detail.structure,
-        graph: detail.graph_data,
-        detected_patterns: detail.detected_patterns,
-        optimization_suggestions: detail.optimization_suggestions,
-        functions: [],
-        loops: [],
-        recursion: {},
-        analysis_scope: "legacy_unknown",
-        analysis_complete: null,
-        analysis_status: "LEGACY_RECORD",
-        submission_id: detail.submission_id,
-        provenance: detail.provenance ?? null,
-      };
+      // Prefer the original persisted snapshot when available.
+      const persisted = detail.analysis_snapshot;
+
+      const restoredResult: AnalyzeResponse = persisted?.analysis &&
+        typeof persisted.analysis === "object"
+          ? (persisted.analysis as unknown as AnalyzeResponse)
+          : {
+              success: true,
+              time_complexity: detail.time_complexity,
+              space_complexity: detail.space_complexity,
+              confidence: detail.confidence as AnalyzeResponse["confidence"],
+              complexity_reasoning: detail.complexity_reasoning,
+              statistics: detail.statistics,
+              structure: detail.structure,
+              graph: detail.graph_data,
+              detected_patterns: detail.detected_patterns,
+              optimization_suggestions: detail.optimization_suggestions,
+              functions: [],
+              loops: [],
+              recursion: {},
+              analysis_scope: "legacy_unknown",
+              analysis_complete: null,
+              analysis_status: "LEGACY_RECORD",
+              submission_id: detail.submission_id,
+              provenance: detail.provenance ?? null,
+            };
+
+      const restoredIncludeSource = persisted?.source?.included === true;
+      const restoredCode =
+        restoredIncludeSource && typeof persisted?.source?.code === "string"
+          ? persisted.source.code
+          : detail.code;
+
+      setIncludeSource(restoredIncludeSource);
+
+      const restoredFieldPresence = Array.isArray(persisted?.field_presence)
+        ? persisted.field_presence
+        : [
+            "time_complexity",
+            "space_complexity",
+            "confidence",
+            "complexity_reasoning",
+            "statistics",
+            "structure",
+            "graph",
+            "detected_patterns",
+            "optimization_suggestions",
+            "submission_id",
+            ...(detail.provenance !== undefined ? ["provenance"] : []),
+          ];
+
+      setCode(restoredCode);
       setAnalysisResult(restoredResult);
       setAnalysisSnapshot({
         result: restoredResult,
-        code: detail.code,
-        generatedAt: detail.created_at,
+        code: restoredCode,
+        includeSource: restoredIncludeSource,
+        generatedAt: persisted?.generated_at || detail.created_at,
+        fieldPresence: restoredFieldPresence,
       });
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : "Unknown error";
@@ -176,6 +219,8 @@ export default function Home() {
             code={code}
             onChange={setCode}
             onAnalyze={handleAnalyze}
+            includeSource={includeSource}
+            onIncludeSourceChange={setIncludeSource}
             onReset={handleReset}
             isLoading={isLoading}
             onSelectExample={handleSelectExample}
@@ -400,6 +445,9 @@ export default function Home() {
                 confidenceReasons={analysisResult.confidence_reasons}
                 limitations={analysisResult.limitations}
                 unresolvedCalls={analysisResult.unresolved_calls}
+                costEvidence={analysisResult.cost_evidence}
+                costEvidenceTruncated={analysisResult.cost_evidence_truncated}
+                costEvidenceSchemaVersion={analysisResult.cost_evidence_schema_version}
               />
 
               {/* 5. Analyzer & Runtime Provenance */}
@@ -426,7 +474,9 @@ export default function Home() {
           onClose={() => setIsReportOpen(false)}
           result={analysisSnapshot.result}
           code={analysisSnapshot.code}
+          includeSource={analysisSnapshot.includeSource}
           generatedAt={analysisSnapshot.generatedAt}
+          fieldPresence={analysisSnapshot.fieldPresence}
         />
       )}
     </div>

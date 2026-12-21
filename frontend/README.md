@@ -103,11 +103,13 @@ The main workspace is assembled in `app/page.tsx`. Its principal components are:
 | `ComplexityOverview` | Presents the returned time and space complexity, tight bound when available, confidence, nesting information, and space breakdown. |
 | `StatisticsGrid` | Summarizes code statistics such as function, loop, conditional, recursion, operation, and comprehension counts. |
 | `MetricsOverview` | Presents project-level metrics returned by the backend for the analyzed project. |
-| `ProjectCorrelationSection` | Displays correlations between project metrics and the available per-scope metrics. |
+| `ProjectCorrelationSection` | Displays correlations between project metrics and the available per-scope metrics, with a keyboard-accessible Chart/Data table switch that keeps the selected metric and exposes unavailable/non-finite observations. |
 | `ScopeMetricsTable` | Shows the metrics returned for individual analysis scopes in a tabular view. |
-| `ComplexityChart` | Uses Recharts to display the theoretical growth curves supplied by the backend. |
+| `ComplexityChart` | Uses Recharts to display the theoretical growth curves supplied by the backend, with an accessible data-table alternative listing every series, the active series, axis labels, and non-finite omission counts. |
+| `ChartViewToggle` | Shared keyboard-accessible Chart/Data table switch used by the analytical chart components. |
 | `StructureFlow` | Uses React Flow to render the returned code-structure nodes and edges as an interactive diagram. |
-| `ReasoningPanel` | Displays the complexity explanation, detected patterns, optimization suggestions, and available reasoning details such as recurrence information and limitations. |
+| `ReasoningPanel` | Displays the complexity explanation, detected patterns, optimization suggestions, and available reasoning details such as recurrence information and limitations, plus a collapsed structured cost-evidence view. |
+| `CostEvidencePanel` | Collapsible, bounded table of versioned per-operation cost evidence with source locations, provenance classification, loop multipliers, assumptions and limitations. |
 | `HistoryDrawer` | Loads saved analysis entries and lets a user select a previous submission to restore its code and result. |
 | `ReportModal` | Formats the current analysis as a Markdown report that can be copied or downloaded. |
 | `Navbar` | Displays backend/database status and provides access to analysis history and report export. |

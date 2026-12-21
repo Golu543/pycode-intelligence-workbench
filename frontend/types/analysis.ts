@@ -203,6 +203,42 @@ export interface ProvenanceCompatibility {
   unavailable_groups: MetricGroupName[];
 }
 
+export type CostEvidenceOperationKind =
+  | "call"
+  | "builtin_operation"
+  | "loop"
+  | "callback"
+  | "recurrence"
+  | "allocation"
+  | "class_definition";
+
+export type CostEvidenceSourceKind =
+  | "proven_builtin"
+  | "resolved_user_function"
+  | "inferred"
+  | "unresolved";
+
+export interface CostEvidence {
+  evidence_id: string;
+  scope_id: string;
+  scope_name: string;
+  operation: string;
+  operation_kind: CostEvidenceOperationKind;
+  source_kind: CostEvidenceSourceKind;
+  line?: number | null;
+  column?: number | null;
+  target?: string | null;
+  receiver_evidence?: string[];
+  arguments?: string[];
+  operation_bound: string;
+  loop_depth: number;
+  loop_multiplier?: string | null;
+  enclosing_loop_id?: string | null;
+  composition: string;
+  assumptions?: string[];
+  limitations?: string[];
+  confidence: "HIGH" | "MEDIUM" | "LOW" | "UNSUPPORTED";
+}
 export interface AnalyzeResponse {
   success: boolean;
   time_complexity: string;
@@ -232,6 +268,9 @@ export interface AnalyzeResponse {
   known_time_complexity?: string | null;
   known_space_complexity?: string | null;
   unresolved_costs?: UnresolvedCostInfo[];
+  cost_evidence?: CostEvidence[];
+  cost_evidence_schema_version?: string | null;
+  cost_evidence_truncated?: boolean | null;
   unresolved_calls?: UnresolvedCallInfo[];
   unsupported_patterns?: string[];
   limitations?: string[];
@@ -243,6 +282,8 @@ export interface AnalyzeResponse {
   scope_metrics?: UnifiedScopeMetrics[];
   project_metrics?: ProjectMetricsSummary | null;
   provenance?: AnalysisProvenance | null;
+  generated_at?: string;
+  field_presence?: string[];
 }
 
 // ============================================================================
@@ -403,6 +444,16 @@ export interface HistoryPage {
  */
 export type HistoryDeleteOutcome = "deleted" | "not_found";
 
+export interface PersistedAnalysisSnapshot {
+  schema_version: string;
+  generated_at: string;
+  source: {
+    included: boolean;
+    code?: string;
+  } | null;
+  analysis: Record<string, unknown>;
+  field_presence: string[];
+}
 export interface HistoryDetail extends HistoryItem {
   code: string;
   complexity_reasoning: string;
@@ -413,6 +464,7 @@ export interface HistoryDetail extends HistoryItem {
   optimization_suggestions: string[];
   comparison_snapshot?: Record<string, unknown> | null;
   provenance?: AnalysisProvenance | null;
+  analysis_snapshot?: PersistedAnalysisSnapshot | null;
 }
 
 export interface MetricDiff<T = unknown> {

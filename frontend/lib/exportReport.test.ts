@@ -9,6 +9,8 @@ const SOURCE =
 
 function completeAnalysis(): AnalyzeResponse {
   return {
+    generated_at: GENERATED_AT,
+    field_presence: ["unresolved_costs", "project_metrics"],
     success: true,
     time_complexity: "O(2^n)",
     tight_bound: "Theta(2^n)",
@@ -167,8 +169,18 @@ function completeAnalysis(): AnalyzeResponse {
   };
 }
 
-function parseSnapshot(analysis: AnalyzeResponse, source = SOURCE) {
-  const text = serializeAnalysisSnapshot({ source, analysis, generatedAt: GENERATED_AT });
+function parseSnapshot(
+  analysis: AnalyzeResponse,
+  source = SOURCE,
+  fieldPresence = analysis.field_presence,
+) {
+  const text = serializeAnalysisSnapshot({
+    source,
+    includeSource: true,
+    analysis,
+    generatedAt: GENERATED_AT,
+    fieldPresence,
+  });
   return { text, parsed: JSON.parse(text) as Record<string, unknown> };
 }
 
@@ -177,7 +189,7 @@ test("complete response: preserves the full snapshot with exact numbers", () => 
   assert.equal(REPORT_VERSION, "1.0");
   assert.equal(parsed.report_version, "1.0");
   assert.equal(parsed.generated_at, GENERATED_AT);
-  assert.equal(parsed.source, SOURCE);
+  assert.deepEqual(parsed.source, { included: true, code: SOURCE });
   const analysis = parsed.analysis as Record<string, unknown>;
   assert.equal(analysis.time_complexity, "O(2^n)");
   assert.equal(analysis.tight_bound, "Theta(2^n)");
@@ -199,10 +211,83 @@ test("complete response: preserves the full snapshot with exact numbers", () => 
   assert.ok(text.endsWith("\n"));
 });
 
+test("cost evidence: preserves all structured evidence and metadata", () => {
+  const analysis = completeAnalysis();
+  analysis.cost_evidence_schema_version = "1.0";
+  analysis.cost_evidence_truncated = true;
+  analysis.cost_evidence = [{
+    evidence_id: "evidence-1",
+    scope_id: "fib@1",
+    scope_name: "fib",
+    operation: "recursive call",
+    operation_kind: "call",
+    source_kind: "resolved_user_function",
+    line: 4,
+    column: 11,
+    target: "fib",
+    receiver_evidence: ["function call"],
+    arguments: ["n - 1"],
+    operation_bound: "O(2^n)",
+    loop_depth: 0,
+    loop_multiplier: null,
+    enclosing_loop_id: null,
+    composition: "Recursive branching",
+    assumptions: ["Two recursive branches"],
+    limitations: ["Input-dependent recursion"],
+    confidence: "HIGH",
+  }];
+
+  const { parsed } = parseSnapshot(analysis);
+  const out = parsed.analysis as Record<string, unknown>;
+
+  assert.equal(out.cost_evidence_schema_version, "1.0");
+  assert.equal(out.cost_evidence_truncated, true);
+  assert.deepEqual(out.cost_evidence, [{
+    evidence_id: "evidence-1",
+    scope_id: "fib@1",
+    scope_name: "fib",
+    operation: "recursive call",
+    operation_kind: "call",
+    source_kind: "resolved_user_function",
+    line: 4,
+    column: 11,
+    target: "fib",
+    receiver_evidence: ["function call"],
+    arguments: ["n - 1"],
+    operation_bound: "O(2^n)",
+    loop_depth: 0,
+    loop_multiplier: null,
+    enclosing_loop_id: null,
+    composition: "Recursive branching",
+    assumptions: ["Two recursive branches"],
+    limitations: ["Input-dependent recursion"],
+    confidence: "HIGH",
+  }]);
+});
+
+test("cost evidence: legacy missing fields become null and empty values stay intact", () => {
+  const analysis = completeAnalysis();
+  const { parsed } = parseSnapshot(analysis);
+  const out = parsed.analysis as Record<string, unknown>;
+
+  assert.equal(out.cost_evidence, null);
+  assert.equal(out.cost_evidence_schema_version, null);
+  assert.equal(out.cost_evidence_truncated, null);
+
+  analysis.cost_evidence = [];
+  analysis.cost_evidence_schema_version = "1.0";
+  analysis.cost_evidence_truncated = false;
+
+  const updated = parseSnapshot(analysis).parsed.analysis as Record<string, unknown>;
+
+  assert.deepEqual(updated.cost_evidence, []);
+  assert.equal(updated.cost_evidence_schema_version, "1.0");
+  assert.equal(updated.cost_evidence_truncated, false);
+});
 test("serializing the same snapshot twice is byte-identical", () => {
   const analysis = completeAnalysis();
-  const first = serializeAnalysisSnapshot({ source: SOURCE, analysis, generatedAt: GENERATED_AT });
-  const second = serializeAnalysisSnapshot({ source: SOURCE, analysis, generatedAt: GENERATED_AT });
+  const first = serializeAnalysisSnapshot({ source: SOURCE, includeSource: true, analysis, generatedAt: GENERATED_AT });
+  const second = serializeAnalysisSnapshot({ source: SOURCE, includeSource: true, analysis, generatedAt: GENERATED_AT });
   assert.equal(first, second);
 });
 
@@ -307,10 +392,26 @@ test("snapshot pairing: the exported source is the source passed in", () => {
   const otherSource = "x = 1\n";
   const first = parseSnapshot(analysis, SOURCE);
   const second = parseSnapshot(analysis, otherSource);
-  assert.equal(first.parsed.source, SOURCE);
-  assert.equal(second.parsed.source, otherSource);
+  assert.deepEqual(first.parsed.source, { included: true, code: SOURCE });
+  assert.deepEqual(second.parsed.source, { included: true, code: otherSource });
   assert.notEqual(first.text, second.text);
 });
+
+test("source exclusion omits source code from the JSON snapshot", () => {
+  const privateSource = "PRIVATE_SOURCE_SENTINEL = 123";
+  const text = serializeAnalysisSnapshot({
+    source: privateSource,
+    includeSource: false,
+    analysis: completeAnalysis(),
+    generatedAt: GENERATED_AT,
+  });
+
+  const parsed = JSON.parse(text) as AnalysisSnapshot;
+  assert.deepEqual(parsed.source, { included: false });
+  assert.equal("code" in parsed.source, false);
+  assert.ok(!text.includes(privateSource));
+});
+
 
 test("nested optional metrics normalize to null at any depth", () => {
   const analysis = completeAnalysis();
@@ -502,4 +603,88 @@ test("serializeScopeMetricsCsv: missing or empty scope_metrics emits header-only
   const analysis = completeAnalysis();
   delete (analysis as unknown as Record<string, unknown>).scope_metrics;
   assert.equal(serializeScopeMetricsCsv(analysis), `${SCOPE_METRICS_CSV_HEADERS.join(",")}\n`);
+});
+
+
+import type { AnalysisSnapshot } from "./exportReport.ts";
+
+test("field_presence distinguishes absent fields from explicitly empty values", () => {
+  const analysis = completeAnalysis();
+  analysis.unresolved_costs = [];
+  delete (analysis as unknown as Record<string, unknown>).project_metrics;
+  const fieldPresence = ["unresolved_costs"];
+
+  const { parsed } = parseSnapshot(analysis, SOURCE, fieldPresence);
+  const presence = parsed.field_presence as string[];
+  const out = parsed.analysis as Record<string, unknown>;
+
+  assert.ok(presence.includes("unresolved_costs"));
+  assert.ok(!presence.includes("project_metrics"));
+  assert.ok(!presence.includes("persistence_warning"));
+
+  // The normalized payload remains backward-compatible.
+  assert.deepEqual(out.unresolved_costs, []);
+  assert.equal(out.project_metrics, null);
+});
+
+test("field_presence is sorted, unique, and excludes persistence warnings", () => {
+  const analysis = completeAnalysis();
+  const text = serializeAnalysisSnapshot({
+    source: SOURCE,
+    includeSource: true,
+    analysis,
+    generatedAt: GENERATED_AT,
+    fieldPresence: [
+      "statistics",
+      "time_complexity",
+      "statistics",
+      "persistence_warning",
+    ],
+  });
+
+  const parsed = JSON.parse(text) as AnalysisSnapshot;
+
+  assert.deepEqual(parsed.field_presence, [
+    "statistics",
+    "time_complexity",
+  ]);
+});
+
+test("versioned export supports typed JSON parse and round-trip", () => {
+  const analysis = completeAnalysis();
+  const text = serializeAnalysisSnapshot({
+    source: SOURCE,
+    includeSource: true,
+    analysis,
+    generatedAt: GENERATED_AT,
+  });
+
+  const parsed = JSON.parse(text) as AnalysisSnapshot;
+  const roundTrip = JSON.parse(
+    JSON.stringify(parsed),
+  ) as AnalysisSnapshot;
+
+  assert.equal(roundTrip.report_version, REPORT_VERSION);
+  assert.equal(roundTrip.generated_at, GENERATED_AT);
+  assert.deepEqual(roundTrip.source, { included: true, code: SOURCE });
+  assert.equal(roundTrip.analysis.time_complexity, "O(2^n)");
+  assert.deepEqual(roundTrip.field_presence, parsed.field_presence);
+  assert.deepEqual(roundTrip, parsed);
+});
+
+test("persistence warnings are never included in exported analysis values", () => {
+  const analysis = completeAnalysis();
+  analysis.persistence_warning = "Internal database connection details";
+
+  const { parsed } = parseSnapshot(analysis);
+  const out = parsed.analysis as Record<string, unknown>;
+
+  assert.equal(out.persistence_warning, null);
+  assert.ok(
+    !(parsed.field_presence as string[]).includes("persistence_warning"),
+  );
+  assert.equal(
+    JSON.stringify(parsed).includes("Internal database connection details"),
+    false,
+  );
 });

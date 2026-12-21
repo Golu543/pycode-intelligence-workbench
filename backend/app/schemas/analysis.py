@@ -6,11 +6,17 @@ from app.core.python_version import format_target_python_version, validate_targe
 from app.schemas.metrics import UnifiedScopeMetrics, ProjectMetricsSummary
 from app.schemas.provenance import AnalysisProvenance
 
+COST_EVIDENCE_SCHEMA_VERSION = "1.0"
+
 
 class AnalyzeRequest(BaseModel):
     code: str = Field(..., min_length=1, description="Python source code to analyze")
     title: Optional[str] = Field(default="Untitled Snippet", max_length=255)
     project_id: Optional[str] = None
+    include_source: bool = Field(
+        default=False,
+        description="Whether to include source code in the persisted analysis snapshot",
+    )
     target_python_version: Optional[str] = Field(
         default=None,
         description=(
@@ -107,6 +113,9 @@ class SpaceBreakdown(BaseModel):
 class RecurrenceInfo(BaseModel):
     present: bool = False
     expression: Optional[str] = None
+    has_memoization: bool = False
+    memoization_status: Optional[Literal["none", "proven", "ambiguous"]] = None
+    memoization_evidence: List[str] = Field(default_factory=list)
     is_solved: bool = False
     branching_factor: int = 0
     total_call_sites: int = 0
@@ -134,6 +143,48 @@ class UnresolvedCostItem(BaseModel, Mapping):
 
     def __contains__(self, key: object) -> bool:
         return key in type(self).model_fields
+
+
+class CostEvidence(BaseModel):
+    """Versioned, bounded per-operation provenance for a complexity conclusion.
+
+    Records point back to a source location and carry the local modeled bound,
+    how enclosing loops or call composition use it, and the evidence or
+    limitations that justify the source-kind classification.
+    """
+
+    evidence_id: str
+    scope_id: str
+    scope_name: str
+    operation: str
+    operation_kind: Literal[
+        "call",
+        "builtin_operation",
+        "loop",
+        "callback",
+        "recurrence",
+        "allocation",
+        "class_definition",
+    ]
+    source_kind: Literal[
+        "proven_builtin",
+        "resolved_user_function",
+        "inferred",
+        "unresolved",
+    ]
+    line: Optional[int] = None
+    column: Optional[int] = None
+    target: Optional[str] = None
+    receiver_evidence: List[str] = Field(default_factory=list)
+    arguments: List[str] = Field(default_factory=list)
+    operation_bound: str = "Unknown"
+    loop_depth: int = 0
+    loop_multiplier: Optional[str] = None
+    enclosing_loop_id: Optional[str] = None
+    composition: str = ""
+    assumptions: List[str] = Field(default_factory=list)
+    limitations: List[str] = Field(default_factory=list)
+    confidence: Literal["HIGH", "MEDIUM", "LOW", "UNSUPPORTED"] = "HIGH"
 
 
 class AnalyzeResponse(BaseModel):
@@ -166,6 +217,9 @@ class AnalyzeResponse(BaseModel):
     known_space_complexity: Optional[str] = None
     unresolved_costs: List[UnresolvedCostItem] = Field(default_factory=list)
     unresolved_calls: List[Dict[str, Any]] = Field(default_factory=list)
+    cost_evidence: List[CostEvidence] = Field(default_factory=list)
+    cost_evidence_schema_version: str = COST_EVIDENCE_SCHEMA_VERSION
+    cost_evidence_truncated: bool = False
     unsupported_patterns: List[str] = Field(default_factory=list)
     limitations: List[str] = Field(default_factory=list)
     call_graph: Dict[str, Any] = Field(default_factory=dict)
@@ -176,6 +230,8 @@ class AnalyzeResponse(BaseModel):
     scope_metrics: List[UnifiedScopeMetrics] = Field(default_factory=list)
     project_metrics: Optional[ProjectMetricsSummary] = None
     provenance: Optional[AnalysisProvenance] = None
+    generated_at: Optional[str] = None
+    field_presence: List[str] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def validate_legacy_and_status_invariants(self) -> "AnalyzeResponse":

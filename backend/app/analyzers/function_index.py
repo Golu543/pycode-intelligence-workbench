@@ -70,7 +70,7 @@ TRUSTED_CLASS_DECORATORS = frozenset({
 # Metaclasses whose class creation does not run user code.
 KNOWN_METACLASSES = frozenset({"builtins.type", "abc.ABCMeta"})
 # Built-in names that may be used without an import.
-_BUILTIN_ORIGINS = frozenset({"staticmethod", "classmethod", "property", "type"})
+_BUILTIN_ORIGINS = frozenset({"staticmethod", "classmethod", "property", "type", "list", "len", "sum", "min", "max", "sorted"})
 _SOURCE_BINDING = "<source>"
 
 

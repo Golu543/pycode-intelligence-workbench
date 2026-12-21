@@ -54,6 +54,7 @@ class HistoryDetailResponse(BaseModel):
     optimization_suggestions: List[str]
     comparison_snapshot: Optional[Dict[str, Any]] = None
     provenance: Optional[AnalysisProvenance] = None
+    analysis_snapshot: Optional[Dict[str, Any]] = None
     created_at: datetime
 
     model_config = {"from_attributes": True}

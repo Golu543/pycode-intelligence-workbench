@@ -2,7 +2,8 @@
 
 import React from "react";
 import { HelpCircle, CheckCircle2, Lightbulb, AlertCircle, GitBranch, Sigma, AlertTriangle } from "lucide-react";
-import { RecurrenceInfo, UnresolvedCallInfo } from "@/types/analysis";
+import { CostEvidence, RecurrenceInfo, UnresolvedCallInfo } from "@/types/analysis";
+import { CostEvidencePanel } from "./CostEvidencePanel";
 
 interface ReasoningPanelProps {
   timeComplexity: string;
@@ -14,6 +15,9 @@ interface ReasoningPanelProps {
   confidenceReasons?: string[];
   limitations?: string[];
   unresolvedCalls?: UnresolvedCallInfo[];
+  costEvidence?: CostEvidence[];
+  costEvidenceTruncated?: boolean | null;
+  costEvidenceSchemaVersion?: string | null;
 }
 
 export const ReasoningPanel: React.FC<ReasoningPanelProps> = ({
@@ -26,8 +30,12 @@ export const ReasoningPanel: React.FC<ReasoningPanelProps> = ({
   confidenceReasons,
   limitations,
   unresolvedCalls,
+  costEvidence,
+  costEvidenceTruncated,
+  costEvidenceSchemaVersion,
 }) => {
   return (
+    <div className="space-y-4">
     <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
       {/* Mathematical Explanation Card */}
       <div className="p-4 bg-zinc-900/60 border border-zinc-800 rounded-xl flex flex-col justify-between space-y-4">
@@ -181,6 +189,12 @@ export const ReasoningPanel: React.FC<ReasoningPanelProps> = ({
           </span>
         </div>
       </div>
+    </div>
+    <CostEvidencePanel
+      evidence={costEvidence}
+      truncated={costEvidenceTruncated}
+      schemaVersion={costEvidenceSchemaVersion}
+    />
     </div>
   );
 };

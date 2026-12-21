@@ -45,12 +45,29 @@ class ComplexityClass:
         return cls("linearithmic", poly_degree=1.0, log_degree=1.0, variables=(var,))
 
     @classmethod
-    def polynomial(cls, degree: float, var: str = "n") -> "ComplexityClass":
+    def polynomial(
+        cls, degree: float, var: str = "n", *, log_degree: float = 0.0
+    ) -> "ComplexityClass":
+        """``n^degree log^log_degree n``, normalized to the narrowest category.
+
+        The ``polynomial`` category already carries ``log_degree`` through
+        rendering, ranking, dominance and multiplication; only this factory
+        discarded it. Normalizing here keeps every existing bound in the exact
+        category it had before -- ``polynomial(1)`` is still ``linear`` and
+        ``polynomial(1, log_degree=1)`` is still ``linearithmic`` -- so no
+        consumer sees a new category for a result it already handled.
+        """
+        if log_degree <= 0:
+            if degree == 0:
+                return cls.constant()
+            if degree == 1:
+                return cls.linear(var)
+            return cls("polynomial", poly_degree=degree, log_degree=0.0, variables=(var,))
         if degree == 0:
-            return cls.constant()
-        if degree == 1:
-            return cls.linear(var)
-        return cls("polynomial", poly_degree=degree, log_degree=0.0, variables=(var,))
+            return cls.logarithmic(log_degree)
+        if degree == 1 and log_degree == 1:
+            return cls.linearithmic(var)
+        return cls("polynomial", poly_degree=degree, log_degree=log_degree, variables=(var,))
 
     @classmethod
     def exponential(cls, base: float = 2.0, poly_factor: float = 0.0, *, var: str = "n") -> "ComplexityClass":
@@ -249,11 +266,25 @@ class ComplexityClass:
 
         if self.category == "polynomial":
             deg = int(self.poly_degree) if self.poly_degree.is_integer() else self.poly_degree
-            base = f"{var}²" if deg == 2 else (f"{var}³" if deg == 3 else f"{var}^{deg}")
+            log_str = ""
             if self.log_degree > 0:
-                log_str = f"log {var}" if self.log_degree == 1.0 else f"log^{int(self.log_degree)} {var}"
-                return f"{base} {log_str}"
-            return base
+                log_str = (
+                    f"log {var}"
+                    if self.log_degree == 1.0
+                    else f"log^{int(self.log_degree)} {var}"
+                )
+            if deg == 0:
+                # n^0 is 1; the logarithmic factor is the whole term.
+                return log_str or "1"
+            if deg == 1:
+                base = var
+            elif deg == 2:
+                base = f"{var}²"
+            elif deg == 3:
+                base = f"{var}³"
+            else:
+                base = f"{var}^{deg}"
+            return f"{base} {log_str}" if log_str else base
 
         if self.category == "exponential":
             b = int(self.exp_base) if self.exp_base.is_integer() else round(self.exp_base, 2)

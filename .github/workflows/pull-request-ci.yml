@@ -97,7 +97,7 @@ jobs:
           import os
           import psycopg
 
-          expected_head_revision = "9a4e7c2b1d08"
+          expected_head_revision = "e210a6b9c4d1"
 
           expected_tables = {
               "users",
@@ -134,7 +134,7 @@ jobs:
                   ).fetchall()
               }
               nullable_json_columns = {}
-              for column_name in ("comparison_snapshot", "provenance"):
+              for column_name in ("comparison_snapshot", "provenance", "analysis_snapshot"):
                   nullable_json_columns[column_name] = connection.execute(
                       """
                       SELECT data_type, is_nullable

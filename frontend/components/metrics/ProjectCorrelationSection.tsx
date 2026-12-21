@@ -27,6 +27,7 @@ import {
   Scale,
   ShieldCheck,
 } from "lucide-react";
+import { ChartView, ChartViewToggle } from "@/components/ChartViewToggle";
 
 interface ProjectCorrelationSectionProps {
   correlation: ProjectCorrelationReport | null | undefined;
@@ -93,6 +94,18 @@ function formatInt(val: number | null | undefined): string {
   if (val === null || val === undefined) return "—";
   if (!Number.isFinite(val)) return "—";
   return val.toLocaleString("en-US");
+}
+
+function formatObservationValue(val: unknown): string {
+  if (typeof val !== "number" || !Number.isFinite(val)) return "Unavailable";
+  return Number.isInteger(val) ? formatInt(val) : formatCoeff(val);
+}
+
+function formatScopeLocation(scope?: UnifiedScopeMetrics): string {
+  if (!scope || scope.lineno == null) return "Unavailable";
+  return scope.end_lineno != null && scope.end_lineno !== scope.lineno
+    ? `L${scope.lineno}–L${scope.end_lineno}`
+    : `L${scope.lineno}`;
 }
 
 interface CustomTooltipProps {
@@ -171,6 +184,7 @@ export const ProjectCorrelationSection: React.FC<ProjectCorrelationSectionProps>
   }, [dimensionsMap]);
 
   const [selectedDimensionKey, setSelectedDimensionKey] = useState<string | null>(null);
+  const [view, setView] = useState<ChartView>("chart");
   const [prevCorrelation, setPrevCorrelation] = useState<ProjectCorrelationReport | null | undefined>(correlation);
 
   // Sync state with props: reset selection if correlation report instance changes
@@ -296,6 +310,7 @@ export const ProjectCorrelationSection: React.FC<ProjectCorrelationSectionProps>
         icon: Network,
       }
     : null;
+  const allPairs = activeDimension?.pairs ?? [];
 
   const getStatusBadge = (status: CorrelationDimension["status"]) => {
     switch (status) {
@@ -463,6 +478,11 @@ export const ProjectCorrelationSection: React.FC<ProjectCorrelationSectionProps>
 
             {/* Dimension KPI Badges */}
             <div className="flex flex-wrap items-center gap-2 text-xs font-mono">
+              <ChartViewToggle
+                view={view}
+                onChange={setView}
+                label={`${activeMeta.label} view`}
+              />
               <div className="px-2.5 py-1 rounded bg-zinc-950/70 border border-zinc-800">
                 <span className="text-zinc-500 mr-1.5">Pearson (r):</span>
                 <span className="font-bold text-emerald-400">
@@ -495,9 +515,10 @@ export const ProjectCorrelationSection: React.FC<ProjectCorrelationSectionProps>
             </div>
           )}
 
-          {/* Scatter Plot Body */}
+          {/* Chart / Data Table Body */}
           <div className="p-4">
-            {chartPoints.length > 0 ? (
+            {view === "chart" ? (
+            chartPoints.length > 0 ? (
               <div className="w-full">
                 <div className="h-72 w-full">
                   <ResponsiveContainer width="100%" height="100%">
@@ -596,6 +617,97 @@ export const ProjectCorrelationSection: React.FC<ProjectCorrelationSectionProps>
                   {activeDimension.diagnostic_message ||
                     "Submit Python functions or methods with complete CFG analysis to generate data points."}
                 </p>
+              </div>
+            )
+            ) : (
+              <div
+                role="region"
+                aria-label={`${activeMeta.label} correlation data table`}
+                tabIndex={0}
+                className="w-full max-h-80 overflow-auto rounded-lg border border-zinc-800 focus:outline-hidden focus-visible:ring-2 focus-visible:ring-emerald-500"
+              >
+                <table className="w-full text-left border-collapse text-[11px] font-mono">
+                  <caption className="p-2.5 text-left text-[11px] font-sans text-zinc-300 bg-zinc-950/70 border-b border-zinc-800">
+                    Showing {allPairs.length} paired observation{allPairs.length === 1 ? "" : "s"} for active metric {activeMeta.label}. Axes: Cyclomatic Complexity (M) and {activeMeta.yAxisLabel}.{" "}
+                    {omittedCount > 0
+                      ? `${omittedCount} non-finite or missing pair${omittedCount === 1 ? " is" : "s are"} omitted from the chart and marked Unavailable.`
+                      : "All observation pairs are finite and plotted."}{" "}
+                    Backend sample size: {activeDimension.sample_size}.
+                  </caption>
+                  <thead className="sticky top-0 bg-zinc-900 text-zinc-400 uppercase tracking-wider text-[10px]">
+                    <tr className="border-b border-zinc-800">
+                      <th scope="col" className="py-2 px-2.5 whitespace-nowrap">
+                        Scope
+                      </th>
+                      <th scope="col" className="py-2 px-2.5 whitespace-nowrap">
+                        Source location
+                      </th>
+                      <th scope="col" className="py-2 px-2.5 text-right whitespace-nowrap">
+                        Cyclomatic Complexity (M)
+                      </th>
+                      <th scope="col" className="py-2 px-2.5 text-right whitespace-nowrap">
+                        {activeMeta.yAxisLabel}
+                      </th>
+                      <th scope="col" className="py-2 px-2.5 whitespace-nowrap">
+                        Chart status
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-zinc-800/60">
+                    {allPairs.length === 0 ? (
+                      <tr>
+                        <td
+                          colSpan={5}
+                          className="py-6 px-3 text-center text-zinc-500 font-sans text-xs"
+                        >
+                          No observation pairs available for {activeMeta.label}.{" "}
+                          {activeDimension.diagnostic_message ||
+                            "Submit Python functions or methods with complete CFG analysis to generate data points."}
+                        </td>
+                      </tr>
+                    ) : (
+                      allPairs.map((point, index) => {
+                        const matchedScope = scopeMap.get(point.scope_id);
+                        const isPlotted =
+                          Number.isFinite(point.cyclomatic_complexity) &&
+                          Number.isFinite(point.metric_value);
+                        return (
+                          <tr key={`${point.scope_id}-${index}`} className="bg-zinc-950/20">
+                            <th
+                              scope="row"
+                              className="py-2 px-2.5 text-left font-normal text-zinc-100"
+                            >
+                              <span className="block font-sans font-semibold">
+                                {matchedScope?.name || point.scope_id}
+                              </span>
+                              {matchedScope?.name && (
+                                <span className="block text-[10px] text-zinc-500">
+                                  {point.scope_id}
+                                </span>
+                              )}
+                            </th>
+                            <td className="py-2 px-2.5 text-zinc-400 whitespace-nowrap">
+                              {formatScopeLocation(matchedScope)}
+                            </td>
+                            <td className="py-2 px-2.5 text-right text-zinc-200">
+                              {formatObservationValue(point.cyclomatic_complexity)}
+                            </td>
+                            <td className="py-2 px-2.5 text-right text-cyan-300">
+                              {formatObservationValue(point.metric_value)}
+                            </td>
+                            <td
+                              className={`py-2 px-2.5 font-sans text-[11px] ${
+                                isPlotted ? "text-zinc-400" : "text-amber-300/90"
+                              }`}
+                            >
+                              {isPlotted ? "Plotted" : "Unavailable (omitted from chart)"}
+                            </td>
+                          </tr>
+                        );
+                      })
+                    )}
+                  </tbody>
+                </table>
               </div>
             )}
           </div>

@@ -101,16 +101,17 @@ export function validateWorkflowContent(file, content, filePath = path.join(WORK
 
   // 1e. Check PR summary workflow is isolated from PR intake and retains required permissions
   if (file === 'pull-request-summary.yml') {
-    const hasPullRequestsRead = /pull-requests:\s*read/.test(content);
+    const hasPullRequestsWrite = /pull-requests:\s*write/.test(content);
     const hasIssuesWrite = /issues:\s*write/.test(content);
     const hasActionsRead = /actions:\s*read/.test(content);
+    const hasContentsRead = /contents:\s*read/.test(content);
     const runsSummaryScript = content.includes('node .github/scripts/pr-summary.mjs');
     const coupledToIntake = content.includes('pr-intake.mjs');
 
-    if (hasPullRequestsRead && hasIssuesWrite && hasActionsRead && runsSummaryScript && !coupledToIntake) {
+    if (hasPullRequestsWrite && !hasIssuesWrite && hasActionsRead && hasContentsRead && runsSummaryScript && !coupledToIntake) {
       logs.push(`  ✔ Isolated CI summary contract verified (decoupled from pr-intake.mjs, least-privilege permissions)`);
     } else {
-      errors.push(`  ❌ pull-request-summary.yml must run pr-summary.mjs independently of pr-intake.mjs with actions: read, issues: write, and pull-requests: read!`);
+      errors.push(`  ❌ pull-request-summary.yml must run pr-summary.mjs independently of pr-intake.mjs with contents: read, actions: read, and pull-requests: write, without issues: write!`);
     }
   }
 
@@ -146,6 +147,10 @@ export function validateWorkflowContent(file, content, filePath = path.join(WORK
 
   // 1g. Check PR labeler workflow triggers, trusted checkout, and write permissions for issues & pull-requests
   if (file === 'pull-request-labeler.yml') {
+    const workflowCallBlock = content.match(/workflow_call:\s*inputs:([\s\S]*?)(?=\n  workflow_dispatch:|\n[^ ]|$)/)?.[1] || '';
+    const workflowDispatchBlock = content.match(/workflow_dispatch:\s*inputs:([\s\S]*?)(?=\n  [a-zA-Z_-]+:|\n[^ ]|$)/)?.[1] || '';
+    const callPrNumberIsString = /pr_number:[\s\S]*?required:\s*true[\s\S]*?type:\s*string/.test(workflowCallBlock);
+    const dispatchPrNumberIsNumber = /pr_number:[\s\S]*?required:\s*true[\s\S]*?type:\s*number/.test(workflowDispatchBlock);
     const hasWorkflowCall = content.includes('workflow_call:');
     const hasDispatch = content.includes('workflow_dispatch:');
     const hasBaseCheckout = content.includes('ref: ${{ github.base_ref || github.event.repository.default_branch }}');
@@ -155,7 +160,7 @@ export function validateWorkflowContent(file, content, filePath = path.join(WORK
     const hasReadDowngrade = /\bissues:\s*read\b/.test(content) || /\bpull-requests:\s*read\b/.test(content);
     const runsLabelerScript = content.includes('node .github/scripts/pr-labeler.mjs');
 
-    if (hasWorkflowCall && hasDispatch && hasBaseCheckout && hasContentsRead && hasIssuesWrite && hasPullRequestsWrite && !hasReadDowngrade && runsLabelerScript) {
+    if (hasWorkflowCall && hasDispatch && callPrNumberIsString && dispatchPrNumberIsNumber && hasBaseCheckout && hasContentsRead && hasIssuesWrite && hasPullRequestsWrite && !hasReadDowngrade && runsLabelerScript) {
       logs.push(`  ✔ Reusable PR labeler workflow (workflow_call/dispatch, base checkout, contents: read, issues: write, pull-requests: write, pr-labeler.mjs) verified`);
     } else {
       errors.push(`  ❌ pull-request-labeler.yml must support workflow_call & workflow_dispatch, check out trusted base ref, declare contents: read, issues: write & pull-requests: write (never read-only), and run pr-labeler.mjs!`);
@@ -177,6 +182,8 @@ export function validateWorkflowContent(file, content, filePath = path.join(WORK
     const hasDependencyGateStep = /needs\.label-pr\.result\s*!=\s*['"]success['"]\s*&&\s*needs\.label-pr\.result\s*!=\s*['"]skipped['"]/.test(content);
 
     const labelPrJob = extractWorkflowJobBlock(content, 'label-pr');
+    const hasNormalizedPrNumber =
+      /pr_number:\s*\$\{\{\s*format\('\{0\}',\s*github\.event\.pull_request\.number\s*\|\|\s*inputs\.pr_number\)\s*\}\}/.test(labelPrJob);
     const labelPrPermissionsOk =
       /\bcontents:\s*read\b/.test(labelPrJob) &&
       /\bissues:\s*write\b/.test(labelPrJob) &&
@@ -203,6 +210,7 @@ export function validateWorkflowContent(file, content, filePath = path.join(WORK
       hasNotCancelledJobIf &&
       hasDependencyGateStep &&
       labelPrPermissionsOk &&
+      hasNormalizedPrNumber &&
       validatePolicyReadOnly
     ) {
       logs.push(`  ✔ Sequenced labeler (issues/pull-requests: write) -> fail-closed read-only policy validation architecture verified`);

@@ -9,6 +9,8 @@ interface CodeEditorProps {
   code: string;
   onChange: (value: string) => void;
   onAnalyze: () => void;
+  includeSource: boolean;
+  onIncludeSourceChange: (checked: boolean) => void;
   onReset?: () => void;
   isLoading: boolean;
   onSelectExample: (example: CodeExample) => void;
@@ -18,6 +20,8 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
   code,
   onChange,
   onAnalyze,
+  includeSource,
+  onIncludeSourceChange,
   onReset,
   isLoading,
   onSelectExample,
@@ -79,6 +83,17 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
         </div>
 
         <div className="flex items-center gap-2">
+          <label className="flex items-center gap-1.5 text-xs text-zinc-400 cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={includeSource}
+              onChange={(event) => onIncludeSourceChange(event.target.checked)}
+              disabled={isLoading}
+              className="accent-emerald-500"
+            />
+            Include source in JSON
+          </label>
+
           <button
             onClick={handleReset}
             disabled={isLoading || !code}

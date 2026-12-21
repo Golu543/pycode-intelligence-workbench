@@ -483,7 +483,11 @@ def edit_distance(n, m):
 
 
 def test_27_lru_cache_with_fixed_capacity(analyzer: ComplexityAnalyzer):
-    """Test 27: @lru_cache with fixed maxsize bounds cache entry count."""
+    """Test 27: @lru_cache with fixed maxsize bounds cache entry count, but
+    a bounded cache is not full memoization for a branching recurrence:
+    eviction can force recomputation, so the conservative exponential
+    recurrence is retained unless the working set is proven to fit
+    (issue #184; this expectation previously encoded the buggy O(n))."""
     code = """
 from functools import lru_cache
 
@@ -497,7 +501,10 @@ def memoized_fn(n):
     res = analyzer.analyze(tree)
     fa = {f["name"]: f for f in res.function_analyses}
 
-    assert fa["memoized_fn"]["time_complexity"] == "O(n)"
+    assert fa["memoized_fn"]["time_complexity"] == "O(2^n)"
+    assert any(
+        "evict" in step.lower() for step in res.recurrence.derivation_steps
+    )
 
 
 def test_28_cache_memory_derivation_assumptions_documented(analyzer: ComplexityAnalyzer):

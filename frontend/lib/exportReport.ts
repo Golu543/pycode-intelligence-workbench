@@ -1,6 +1,7 @@
 import type {
   AnalyzeResponse,
   CodeStatistics,
+  CostEvidence,
   CodeStructureData,
   CodeStructureEdge,
   CodeStructureNode,
@@ -33,6 +34,7 @@ type NullNormalized<T> = {
 
 export type SnapshotRecurrence = NullNormalized<RecurrenceInfo>;
 export type SnapshotUnresolvedCost = NullNormalized<UnresolvedCostInfo>;
+export type SnapshotCostEvidence = NullNormalized<CostEvidence>;
 export type SnapshotCyclomatic = NullNormalized<ScopeCyclomaticMetrics>;
 export type SnapshotStructural = NullNormalized<ScopeStructuralMetrics>;
 export type SnapshotHalstead = NullNormalized<ScopeHalsteadMetrics>;
@@ -125,6 +127,9 @@ export interface SnapshotAnalysis {
   known_time_complexity: string | null;
   known_space_complexity: string | null;
   unresolved_costs: SnapshotUnresolvedCost[] | null;
+  cost_evidence: SnapshotCostEvidence[] | null;
+  cost_evidence_schema_version: string | null;
+  cost_evidence_truncated: boolean | null;
   unresolved_calls: AnalyzeResponse["unresolved_calls"] | null;
   unsupported_patterns: string[] | null;
   limitations: string[] | null;
@@ -148,14 +153,20 @@ export interface SnapshotAnalysis {
 export interface AnalysisSnapshot {
   report_version: string;
   generated_at: string;
-  source: string;
+  source: {
+    included: boolean;
+    code?: string;
+  };
+  field_presence: string[];
   analysis: SnapshotAnalysis;
 }
 
 export interface SerializeSnapshotInput {
   source: string;
+  includeSource: boolean;
   analysis: AnalyzeResponse;
   generatedAt: string;
+  fieldPresence?: string[];
 }
 
 function normalizeRecurrence(value: RecurrenceInfo | null | undefined): SnapshotRecurrence | null {
@@ -180,6 +191,29 @@ function normalizeUnresolvedCost(value: UnresolvedCostInfo): SnapshotUnresolvedC
   };
 }
 
+function normalizeCostEvidence(value: CostEvidence): SnapshotCostEvidence {
+  return {
+    evidence_id: value.evidence_id,
+    scope_id: value.scope_id,
+    scope_name: value.scope_name,
+    operation: value.operation,
+    operation_kind: value.operation_kind,
+    source_kind: value.source_kind,
+    line: value.line ?? null,
+    column: value.column ?? null,
+    target: value.target ?? null,
+    receiver_evidence: value.receiver_evidence ?? null,
+    arguments: value.arguments ?? null,
+    operation_bound: value.operation_bound,
+    loop_depth: value.loop_depth,
+    loop_multiplier: value.loop_multiplier ?? null,
+    enclosing_loop_id: value.enclosing_loop_id ?? null,
+    composition: value.composition,
+    assumptions: value.assumptions ?? null,
+    limitations: value.limitations ?? null,
+    confidence: value.confidence,
+  };
+}
 function normalizeCyclomatic(value: ScopeCyclomaticMetrics | null | undefined): SnapshotCyclomatic | null {
   if (value === null || value === undefined) return null;
   return {
@@ -388,7 +422,15 @@ export function serializeAnalysisSnapshot(input: SerializeSnapshotInput): string
   const snapshot: AnalysisSnapshot = {
     report_version: REPORT_VERSION,
     generated_at: input.generatedAt,
-    source: input.source,
+    source: {
+      included: input.includeSource,
+      ...(input.includeSource ? { code: input.source } : {}),
+    },
+    field_presence: [...new Set(
+      (input.fieldPresence ?? analysis.field_presence ?? []).filter(
+        (key) => key !== "persistence_warning",
+      )
+    )].sort(),
     analysis: {
       success: analysis.success ?? null,
       time_complexity: analysis.time_complexity ?? null,
@@ -418,6 +460,11 @@ export function serializeAnalysisSnapshot(input: SerializeSnapshotInput): string
       known_time_complexity: analysis.known_time_complexity ?? null,
       known_space_complexity: analysis.known_space_complexity ?? null,
       unresolved_costs: analysis.unresolved_costs ? analysis.unresolved_costs.map(normalizeUnresolvedCost) : null,
+      cost_evidence: analysis.cost_evidence
+        ? analysis.cost_evidence.map(normalizeCostEvidence)
+        : null,
+      cost_evidence_schema_version: analysis.cost_evidence_schema_version ?? null,
+      cost_evidence_truncated: analysis.cost_evidence_truncated ?? null,
       unresolved_calls: analysis.unresolved_calls ?? null,
       unsupported_patterns: analysis.unsupported_patterns ?? null,
       limitations: analysis.limitations ?? null,
@@ -425,7 +472,7 @@ export function serializeAnalysisSnapshot(input: SerializeSnapshotInput): string
       error: normalizeSyntaxError(analysis.error),
       submission_id: analysis.submission_id ?? null,
       persistence_status: analysis.persistence_status ?? null,
-      persistence_warning: analysis.persistence_warning ?? null,
+      persistence_warning: null,
       scope_metrics: normalizeScopeMetrics(analysis.scope_metrics),
       project_metrics: normalizeProjectMetrics(analysis.project_metrics),
     },
