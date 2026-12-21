@@ -4453,6 +4453,10 @@ class CostComposer:
                         ):
                             resolved_cost = ComplexityClass.constant()
 
+                if not callee_cost.cost_model_complete or resolved_cost.category == "unknown":
+                    reason = f"Cost of resolved user function '{site.callee_name}' cannot be bounded statically"
+                    return ComplexityClass.unknown(reason), False, reason
+
                 return include_arguments(resolved_cost, f"Resolved to user function '{site.callee_name}'")
 
             return include_arguments(ComplexityClass.constant(), f"Self or mutual recursive call to '{site.callee_name}'")
