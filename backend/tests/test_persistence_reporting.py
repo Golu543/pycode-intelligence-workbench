@@ -1,4 +1,5 @@
 import logging
+from datetime import datetime
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
@@ -32,7 +33,11 @@ def test_service_persistence_skipped_when_db_is_none():
 
 def test_service_persistence_success(db_session: Session):
     service = AnalysisService()
-    req = AnalyzeRequest(title="Saved Snippet", code=SAMPLE_CODE)
+    req = AnalyzeRequest(
+        title="Saved Snippet",
+        code=SAMPLE_CODE,
+        include_source=True,
+    )
 
     res = service.analyze_code(req, db=db_session)
 
@@ -58,6 +63,33 @@ def test_service_persistence_success(db_session: Session):
     assert saved_result.time_complexity == res.time_complexity
     assert saved_result.space_complexity == res.space_complexity
     assert saved_result.confidence == res.confidence
+
+    snapshot = saved_result.analysis_snapshot
+    assert isinstance(snapshot, dict)
+    assert snapshot["schema_version"] == "1.0.0"
+
+    generated_at = datetime.fromisoformat(snapshot["generated_at"])
+    assert generated_at.tzinfo is not None
+
+    assert snapshot["source"] == {
+        "included": True,
+        "code": SAMPLE_CODE,
+    }
+
+    assert isinstance(snapshot["analysis"], dict)
+    assert "persistence_warning" not in snapshot["analysis"]
+
+    for field in (
+        "time_complexity",
+        "space_complexity",
+        "confidence",
+        "statistics",
+        "structure",
+        "graph",
+    ):
+        assert field not in snapshot["analysis"]
+        assert field in snapshot["analysis_fields_in_columns"]
+        assert field in snapshot["field_presence"]
 
 
 def test_service_flush_failure_rolls_back_and_reports_warning(db_session: Session, caplog):
@@ -135,7 +167,7 @@ def test_api_analyze_reports_persistence_failure_without_creating_history(client
 def test_api_analyze_success_persists_and_returns_in_history(client: TestClient):
     response = client.post(
         "/api/analyze",
-        json={"title": "API Saved Snippet", "code": SAMPLE_CODE},
+        json={"title": "API Saved Snippet", "code": SAMPLE_CODE, "include_source": True},
     )
 
     assert response.status_code == 200
@@ -160,3 +192,62 @@ def test_api_analyze_success_persists_and_returns_in_history(client: TestClient)
     assert detail["submission_id"] == submission_id
     assert detail["title"] == "API Saved Snippet"
     assert detail["code"] == SAMPLE_CODE
+
+    snapshot = detail["analysis_snapshot"]
+    assert isinstance(snapshot, dict)
+    assert snapshot["schema_version"] == "1.0.0"
+    assert snapshot["source"] == {
+        "included": True,
+        "code": SAMPLE_CODE,
+    }
+
+    assert data["generated_at"] == snapshot["generated_at"]
+    generated_at = datetime.fromisoformat(data["generated_at"])
+    assert generated_at.tzinfo is not None
+
+    restored = snapshot["analysis"]
+    assert isinstance(restored, dict)
+
+    # Structured cost evidence must survive API-to-snapshot persistence.
+    assert isinstance(data["cost_evidence"], list)
+    assert data["cost_evidence"] == restored["cost_evidence"]
+    assert data["cost_evidence_schema_version"] == restored["cost_evidence_schema_version"]
+    assert data["cost_evidence_truncated"] == restored["cost_evidence_truncated"]
+
+    assert restored["time_complexity"] == detail["time_complexity"]
+    assert restored["space_complexity"] == detail["space_complexity"]
+    assert restored["confidence"] == detail["confidence"]
+    assert restored["statistics"] == detail["statistics"]
+    assert restored["structure"] == detail["structure"]
+    assert restored["graph"] == detail["graph_data"]
+    assert "persistence_warning" not in restored
+
+    assert isinstance(snapshot["field_presence"], list)
+    assert data["field_presence"] == snapshot["field_presence"]
+    assert "time_complexity" in snapshot["field_presence"]
+    assert "unsupported_patterns" in data["field_presence"]
+    assert data["unsupported_patterns"] == []
+    assert "error" not in data["field_presence"]
+    assert data["error"] is None
+
+
+def test_service_persistence_excludes_source_by_default(db_session: Session):
+    service = AnalysisService()
+    req = AnalyzeRequest(title="Private Snippet", code=SAMPLE_CODE)
+
+    res = service.analyze_code(req, db=db_session)
+
+    assert res.success is True
+    assert res.persistence_status == "saved"
+
+    saved_result = (
+        db_session.query(AnalysisResult)
+        .filter(AnalysisResult.submission_id == res.submission_id)
+        .first()
+    )
+
+    assert saved_result is not None
+    assert saved_result.analysis_snapshot["source"] == {
+        "included": False,
+    }
+    assert "code" not in saved_result.analysis_snapshot["source"]

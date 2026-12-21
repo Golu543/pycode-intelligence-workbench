@@ -253,6 +253,28 @@ Recursive call structures are discovered by `RecursionAnalyzer` (`backend/app/an
 | **Memoized Recursion** | State-space $n$, $O(1)$ transitions | $O(n)$ | $O(n)$ (Cache + Stack) | `test_memoized_fibonacci_linear` |
 | **Unsupported Recurrence** | Non-standard / unmodeled equations | `Unsupported` | $O(1)$ fallback | `test_unresolved_external_call` |
 
+### 6.3 Master Theorem Cases for Divide-and-Conquer Recurrences
+
+`RecurrenceSolver._solve_divide_and_conquer()` uses the Master Theorem for the named families above and other supported divisors. For $T(n) = a\,T(n/c) + f(n)$ with $p = \log_c a$ and local work $f(n) = \Theta(n^d \log^k n)$:
+
+| Case | Condition | Result |
+|---|---|---|
+| 1 | $p > d$ | $\Theta(n^p)$ — the leaves dominate |
+| 2 | $p = d$ | $\Theta(n^d \log^{k+1} n)$ — summing across $\log_c n$ levels adds one logarithmic factor |
+| 3 | $p < d$ | $\Theta(n^d \log^k n)$ — the root work dominates |
+
+Case 2 adds one logarithmic factor at **every** degree, so $T(n) = 2T(n/2) + \Theta(n)$ is $\Theta(n \log n)$ and $T(n) = 4T(n/2) + \Theta(n^2)$ is $\Theta(n^2 \log n)$ (issue #183). A logarithmic factor already present in $f$ is incremented rather than discarded: $T(n) = 4T(n/2) + \Theta(n^2 \log n)$ is $\Theta(n^2 \log^2 n)$.
+
+The result is carried in `ComplexityClass` as a polynomial degree together with a logarithmic degree, so the factor participates in comparison, dominance, sequential composition and multiplication rather than being a display label. $n^2 \log n$ ranks above $n^2$ and below $n^3$, and a product adds both exponents.
+
+**Applicability.** The solver requires a positive integer branching factor and a finite divisor $c > 1$ before deriving a bound on time or stack depth. A valid divisor gives $O(\log n)$ stack depth, with logarithm base $c$ in the derivation. The merge-sort space model also includes a linear buffer for $2T(n/2)$ with linear local work. The AST extractor currently models recognized divisions as halving, so solver tests supply other divisor values directly.
+
+The cases are stated for local work of the form $n^d \log^k n$. Work the analyzer models as exponential, factorial, a multi-variable sum or an unresolved cost has no such $(d, k)$, so the recurrence is reported unsolved with LOW confidence. Case 3's regularity condition $a\,f(n/c) \le q\,f(n)$ for some $q < 1$ holds for the stated growth rates because $a / c^{\,d} < 1$ follows from $p < d$.
+
+**Tightness.** Case 1 has a tight bound from the leaf count even if the local work is known only as an upper bound. In Cases 2 and 3, an upper bound on local work yields an upper bound on the solution.
+
+**Exponent comparison.** $p = d$ is decided as $a = c^{\,d}$ for integer $d$ rather than by comparing floating-point logarithms, which are not reliable at the boundary — `math.log(243, 3)` is `4.999999999999999`, not `5`. A fractional degree falls back to the computed exponent with a tolerance narrow enough not to merge genuinely different exponents such as $\log_2 3 = 1.585$ and $1.5$.
+
 The loop recurrence solver uses a proven iteration count for a single `range` loop with straight-line recursive calls that decrement the first parameter by one. A nonempty fixed-size loop requires a terminating base case. An empty range leaves only local work. The analyzer reports a partial result for loop bounds or recursive call paths it cannot prove, including independent bounds such as `range(m)` when recursion decrements `n`.
 
 ---
@@ -370,6 +392,19 @@ Directly returned results are recorded as output, while other call results
 contribute to the existing peak live-heap estimate.
 
 ---
+
+### 7.3 Built-in list sorting costs
+
+For a receiver proven to be a built-in list, `list.sort()` is modelled with
+Timsort's O(n log n) worst-case comparison bound, assuming O(1) primitive
+comparisons. A `key` callback is evaluated once per element, so its established
+cost is multiplied by O(n) and combined with the sorting cost. Unknown,
+ambiguous, or dynamically rebound callbacks remain unresolved rather than
+being assigned a guessed cost. The analyzer does not execute callbacks.
+
+Unlike `sorted()`, `list.sort()` sorts the existing list in place and returns
+`None`; it does not create a replacement sorted list. The time-cost model
+therefore does not imply that the operation allocates a second result list.
 
 ## 8. Interprocedural Cost Composition
 

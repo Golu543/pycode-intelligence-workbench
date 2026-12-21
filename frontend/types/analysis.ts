@@ -239,7 +239,6 @@ export interface CostEvidence {
   limitations?: string[];
   confidence: "HIGH" | "MEDIUM" | "LOW" | "UNSUPPORTED";
 }
-
 export interface AnalyzeResponse {
   success: boolean;
   time_complexity: string;
@@ -269,10 +268,10 @@ export interface AnalyzeResponse {
   known_time_complexity?: string | null;
   known_space_complexity?: string | null;
   unresolved_costs?: UnresolvedCostInfo[];
-  unresolved_calls?: UnresolvedCallInfo[];
   cost_evidence?: CostEvidence[];
   cost_evidence_schema_version?: string | null;
   cost_evidence_truncated?: boolean | null;
+  unresolved_calls?: UnresolvedCallInfo[];
   unsupported_patterns?: string[];
   limitations?: string[];
   call_graph?: CallGraphData | Record<string, unknown> | null;
@@ -283,6 +282,8 @@ export interface AnalyzeResponse {
   scope_metrics?: UnifiedScopeMetrics[];
   project_metrics?: ProjectMetricsSummary | null;
   provenance?: AnalysisProvenance | null;
+  generated_at?: string;
+  field_presence?: string[];
 }
 
 // ============================================================================
@@ -443,6 +444,16 @@ export interface HistoryPage {
  */
 export type HistoryDeleteOutcome = "deleted" | "not_found";
 
+export interface PersistedAnalysisSnapshot {
+  schema_version: string;
+  generated_at: string;
+  source: {
+    included: boolean;
+    code?: string;
+  } | null;
+  analysis: Record<string, unknown>;
+  field_presence: string[];
+}
 export interface HistoryDetail extends HistoryItem {
   code: string;
   complexity_reasoning: string;
@@ -453,6 +464,7 @@ export interface HistoryDetail extends HistoryItem {
   optimization_suggestions: string[];
   comparison_snapshot?: Record<string, unknown> | null;
   provenance?: AnalysisProvenance | null;
+  analysis_snapshot?: PersistedAnalysisSnapshot | null;
 }
 
 export interface MetricDiff<T = unknown> {

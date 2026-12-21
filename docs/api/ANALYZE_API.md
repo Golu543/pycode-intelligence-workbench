@@ -246,6 +246,9 @@ class SpaceBreakdown(BaseModel):
 class RecurrenceInfo(BaseModel):
     present: bool = False               # Whether recursion was detected in the routine
     expression: Optional[str] = None    # Mathematical recurrence string, e.g. T(n) = 2T(n/2) + O(n)
+    has_memoization: bool = False       # True only for proven memoization (trusted decorator or coherent same-mapping store)
+    memoization_status: Optional[Literal["none", "proven", "ambiguous"]] = None
+    memoization_evidence: List[str] = []  # Proof or ambiguity diagnostics for memoization detection
     is_solved: bool = False             # Whether recurrence was mapped to a closed-form bound
     branching_factor: int = 0           # Maximum recursive calls along any single path
     total_call_sites: int = 0           # Total number of recursive call nodes in AST

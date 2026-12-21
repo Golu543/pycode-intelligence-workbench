@@ -243,6 +243,32 @@ def _name_is_rebound_in_enclosing_functions(scope, name, index) -> bool:
     return False
 
 
+def _name_is_rebound_in_enclosing_function_scopes(scope, name, index) -> bool:
+    """Check function scopes without treating verified module imports as rebindings."""
+    if _name_is_rebound(scope, name):
+        return True
+    if scope is None or index is None:
+        return False
+
+    current = next(
+        (info for info in index.functions.values() if info.node is scope),
+        None,
+    )
+    parent_id = current.parent_scope_id if current else None
+    visited = set()
+
+    while parent_id and parent_id not in visited:
+        visited.add(parent_id)
+        parent = index.functions.get(parent_id)
+        if parent is None or parent.scope_type == "module":
+            break
+        if name in parent.local_variables or name in parent.shadowed_names:
+            return True
+        parent_id = parent.parent_scope_id
+
+    return False
+
+
 def _is_builtin_container_expr(
     node: Optional[ast.AST],
     scope: Optional[ast.AST],
@@ -262,6 +288,86 @@ def _is_builtin_container_expr(
         func = node.func.id
         return func in _BUILTIN_CONTAINER_CALLS and not _name_is_rebound_in_enclosing_functions(scope, func, index)
     return False
+
+
+def _is_builtin_list_expr(node: Optional[ast.AST], scope: Optional[ast.AST], index=None) -> bool:
+    """Return True only when an expression is proven to create a built-in list."""
+    if isinstance(node, (ast.List, ast.ListComp)):
+        return True
+    if isinstance(node, ast.BinOp):
+        if isinstance(node.op, ast.Mult):
+            return isinstance(node.left, (ast.List, ast.ListComp)) or isinstance(
+                node.right, (ast.List, ast.ListComp)
+            )
+        if isinstance(node.op, ast.Add):
+            return isinstance(node.left, (ast.List, ast.ListComp))
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+        return (
+            node.func.id in ("list", "sorted")
+            and not _name_is_rebound_in_enclosing_functions(scope, node.func.id, index)
+        )
+    return False
+
+
+def _is_builtin_list_local(scope: Optional[ast.AST], name: str, index=None) -> bool:
+    """Prove that a local name is a built-in list, not merely a container."""
+    if scope is None or not name:
+        return False
+
+    annotation = _receiver_annotation(scope, name)
+    if annotation is not None:
+        inferred_type = LocalTypeInference.infer_annotation_type(annotation)
+        if inferred_type != "list":
+            return False
+        # Accept only annotation names whose binding origin proves a
+        # built-in list or the standard-library typing.List alias.
+        annotation_target = annotation.value if isinstance(annotation, ast.Subscript) else annotation
+
+        if isinstance(annotation_target, ast.Name):
+            binding_name = annotation_target.id
+        elif (
+            isinstance(annotation_target, ast.Attribute)
+            and isinstance(annotation_target.value, ast.Name)
+        ):
+            binding_name = annotation_target.value.id
+        else:
+            return False
+
+        if index is None:
+            return False
+
+        if _name_is_rebound_in_enclosing_function_scopes(
+            scope, binding_name, index
+        ):
+            return False
+
+        return index.resolve_origin(annotation_target) in {
+            "builtins.list",
+            "typing.List",
+        }
+
+    if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        params = scope.args
+        if any(
+            arg is not None and arg.arg == name
+            for arg in params.posonlyargs + params.args + params.kwonlyargs
+            + [params.vararg, params.kwarg]
+        ):
+            return False
+
+    if not _is_builtin_container_local(scope, name, index):
+        return False
+
+    assignments = [
+        node for node in ast.walk(scope)
+        if isinstance(node, ast.Assign)
+        and len(node.targets) == 1
+        and isinstance(node.targets[0], ast.Name)
+        and node.targets[0].id == name
+    ]
+    return bool(assignments) and all(
+        _is_builtin_list_expr(node.value, scope, index) for node in assignments
+    )
 
 
 def _is_builtin_container_local(scope: Optional[ast.AST], name: str, index=None) -> bool:
@@ -922,6 +1028,9 @@ class CostComposer:
             cost.recurrence_info = RecurrenceInfo(
                 present=True,
                 expression=recurrence_rel.recurrence_str,
+                has_memoization=recurrence_rel.has_memoization,
+                memoization_status=recurrence_rel.memoization_status,
+                memoization_evidence=recurrence_rel.memoization_evidence,
                 is_solved=recurrence_rel.is_solved,
                 branching_factor=recurrence_rel.branching_factor,
                 total_call_sites=recurrence_rel.total_call_sites,
@@ -982,6 +1091,30 @@ class CostComposer:
                 else:
                     reasoning_parts.append(f"Dominant computational cost derived as {known_time_class.big_o}.")
             cost.complexity_reasoning = " ".join(reasoning_parts)
+
+        if recurrence_rel is not None and recurrence_rel.memoization_status == "ambiguous":
+            memo_messages = list(recurrence_rel.memoization_evidence) or [
+                "Ambiguous memoization pattern: cache-like mapping accesses do not form a coherent same-mapping lookup/store proof."
+            ]
+            for message in memo_messages:
+                if message not in recurrence_rel.derivation_steps:
+                    recurrence_rel.derivation_steps.append(message)
+                if message not in cost.limitations:
+                    cost.limitations.append(message)
+            cost.cost_model_complete = False
+            cost.analysis_complete = False
+            cost.analysis_status = "PARTIAL"
+            if recurrence_rel.confidence == "HIGH":
+                recurrence_rel.confidence = "MEDIUM"
+            if cost.confidence == "HIGH":
+                cost.confidence = "MEDIUM"
+            cost.unresolved_costs.append({
+                "operation": "memoization",
+                "line": getattr(func_info.node, "lineno", 1),
+                "context": "recursion",
+                "loop_depth": 0,
+                "reason": " ".join(memo_messages),
+            })
 
         # Check unknown decorators
         if func_info.has_unknown_decorator:
@@ -1739,6 +1872,105 @@ class CostComposer:
         receiver_name = ""
         if isinstance(call_node.func, ast.Attribute) and isinstance(call_node.func.value, ast.Name):
             receiver_name = call_node.func.value.id
+
+        if method_name == "sort":
+            receiver = call_node.func.value if isinstance(call_node.func, ast.Attribute) else None
+            proven_list = (
+                isinstance(receiver, (ast.List, ast.ListComp))
+                or (
+                    isinstance(receiver, ast.Name)
+                    and _is_builtin_list_local(scope_node, receiver.id, self.index)
+                )
+            )
+            if not proven_list:
+                target = (
+                    ast.unparse(receiver)
+                    if receiver is not None and hasattr(ast, "unparse")
+                    else "receiver"
+                )
+                return (
+                    ComplexityClass.unknown(f"sort() receiver '{target}' is not proven to be a built-in list"),
+                    False,
+                    f"sort() on '{target}' has no evidence establishing built-in list semantics",
+                )
+
+            key_kw = next((kw.value for kw in call_node.keywords if kw.arg == "key"), None)
+            if key_kw is None or (
+                isinstance(key_kw, ast.Constant) and key_kw.value is None
+            ):
+                return (
+                    ComplexityClass.linearithmic(),
+                    True,
+                    "Built-in list.sort() Timsort worst-case O(n log n); comparison cost assumes O(1) primitive comparisons",
+                )
+
+            # Lambda callback work is separately tracked by OperationAnalyzer.
+            # Its repeated expensive operations make the enclosing analysis partial.
+            if isinstance(key_kw, ast.Lambda):
+                return (
+                    ComplexityClass.linearithmic(),
+                    True,
+                    "Built-in list.sort() with lambda key; callback repetition is analysed separately; Timsort O(n log n)",
+                )
+
+            if isinstance(key_kw, ast.Name):
+                key_name = key_kw.id
+                rebound = _name_is_rebound_in_enclosing_functions(
+                    scope_node, key_name, self.index
+                )
+                candidates = self.index.name_to_funcs.get(key_name, [])
+                if not rebound and len(candidates) == 1:
+                    callback_cost = self.computed_costs.get(candidates[0].func_id)
+                    if callback_cost is not None:
+                        total = ComplexityClass.dominant_of(
+                            ComplexityClass.linearithmic(),
+                            ComplexityClass.multiply(
+                                ComplexityClass.linear(),
+                                callback_cost.time_complexity,
+                            ),
+                        )
+                        return (
+                            total,
+                            callback_cost.cost_model_complete,
+                            f"Built-in list.sort() with key function '{key_name}': key runs once per element; total {total.big_o}",
+                        )
+
+                if (
+                    not rebound
+                    and key_name in BUILTIN_COST_MODEL
+                    and BUILTIN_COST_MODEL[key_name] == ComplexityClass.constant()
+                    and not self.index.name_to_funcs.get(key_name)
+                    and self.index.resolve_origin(key_kw) == f"builtins.{key_name}"
+                ):
+                    return (
+                        ComplexityClass.linearithmic(),
+                        True,
+                        f"Built-in list.sort() with constant-cost built-in key '{key_name}': O(n log n)",
+                    )
+                if (
+                    not rebound
+                    and key_name in BUILTIN_COST_MODEL
+                    and BUILTIN_COST_MODEL[key_name] > ComplexityClass.constant()
+                    and self.index.resolve_origin(key_kw) == f"builtins.{key_name}"
+                ):
+                    return (
+                        ComplexityClass.unknown(
+                            f"non-constant built-in key callback '{key_name}' has unknown per-row input size"
+                        ),
+                        False,
+                        f"Built-in list.sort() key '{key_name}' is not constant-cost; callback input size is unknown",
+                    )
+                return (
+                    ComplexityClass.unknown(f"unresolved key function '{key_name}'"),
+                    False,
+                    f"Built-in list.sort() has unresolved or ambiguous key callback '{key_name}'",
+                )
+
+            return (
+                ComplexityClass.unknown("unresolved dynamic sort key callback"),
+                False,
+                "Built-in list.sort() has a dynamic key callback whose cost cannot be established",
+            )
 
         if method_name == "clear":
             receiver = call_node.func.value if isinstance(call_node.func, ast.Attribute) else None
@@ -3524,6 +3756,10 @@ class CostComposer:
         """Resolves built-in function calls under explicit, documented assumptions."""
         fname = site.callee_name
         call = site.call_node
+        scope_info = self.index.functions.get(site.caller_id)
+        scope = scope_info.node if scope_info else (
+            self.index.module_func.node if self.index.module_func else None
+        )
 
         if fname == "next" and call and call.args and isinstance(call.args[0], ast.GeneratorExp):
             return ComplexityClass.unknown(), False, "Work before the first yield of a generator expression is unresolved"
@@ -3975,8 +4211,22 @@ class CostComposer:
                     if found_cost:
                         total = ComplexityClass.dominant_of(ComplexityClass.linearithmic(), ComplexityClass.multiply(ComplexityClass.linear(), found_cost))
                         return total, True, f"sorted() with key function '{key_name}' ({total.big_o})"
-                    elif key_kw.id in BUILTIN_COST_MODEL:
-                        return ComplexityClass.linearithmic(), True, f"sorted() with built-in key '{key_name}' in O(n log n)"
+                    elif (
+                        key_kw.id in BUILTIN_COST_MODEL
+                        and BUILTIN_COST_MODEL[key_kw.id] == ComplexityClass.constant()
+                        and not _name_is_rebound_in_enclosing_functions(scope, key_kw.id, self.index)
+                        and self.index.resolve_origin(key_kw) == f"builtins.{key_kw.id}"
+                    ):
+                        return ComplexityClass.linearithmic(), True, f"sorted() with constant-cost built-in key '{key_name}' in O(n log n)"
+                    elif (
+                        key_kw.id in BUILTIN_COST_MODEL
+                        and BUILTIN_COST_MODEL[key_kw.id] > ComplexityClass.constant()
+                        and not _name_is_rebound_in_enclosing_functions(scope, key_kw.id, self.index)
+                        and self.index.resolve_origin(key_kw) == f"builtins.{key_kw.id}"
+                    ):
+                        return ComplexityClass.unknown(
+                            f"non-constant built-in key callback '{key_name}' has unknown input size"
+                        ), False, f"sorted() key '{key_name}' is not constant-cost; callback input size is unknown"
                     else:
                         return ComplexityClass.unknown(f"unresolved key function '{key_name}'"), False, f"sorted() with unresolved key function '{key_name}'"
             return (

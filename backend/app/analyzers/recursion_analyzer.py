@@ -141,7 +141,9 @@ class RecursionAnalyzer:
             is_bounded_cache,
             bounded_cache_capacity,
             cache_eviction_risk,
-        ) = self._detect_memoization(
+            memoization_status,
+            memoization_evidence,
+        ) = self._inspect_memoization(
             func_node,
             param_names,
             worst_case_branches,
@@ -208,6 +210,8 @@ class RecursionAnalyzer:
             is_bounded_cache=is_bounded_cache,
             bounded_cache_capacity=bounded_cache_capacity,
             cache_eviction_risk=cache_eviction_risk,
+            memoization_status=memoization_status,
+            memoization_evidence=memoization_evidence,
             local_allocation_work=local_alloc,
             allocation_released_before_recursion=alloc_released,
             has_shared_argument=has_shared_arg,
@@ -1105,6 +1109,51 @@ class RecursionAnalyzer:
         function_index: Optional[FunctionIndex] = None,
         recursion_in_loop: bool = False,
     ) -> Tuple[bool, Optional[str], bool, Optional[int], bool]:
+        """Compatibility wrapper returning the historical five-field result."""
+        (
+            has_memoization,
+            state_space,
+            is_bounded_cache,
+            bounded_cache_capacity,
+            cache_eviction_risk,
+            _status,
+            _evidence,
+        ) = self._inspect_memoization(
+            func_node,
+            param_names,
+            worst_case_branches,
+            eager_annotations=eager_annotations,
+            function_index=function_index,
+            recursion_in_loop=recursion_in_loop,
+        )
+        return (
+            has_memoization,
+            state_space,
+            is_bounded_cache,
+            bounded_cache_capacity,
+            cache_eviction_risk,
+        )
+
+    @staticmethod
+    def _memo_key_dump(node: ast.AST) -> str:
+        return ast.dump(node, annotate_fields=False, include_attributes=False)
+
+    @staticmethod
+    def _memo_key_snippet(node: ast.AST) -> str:
+        try:
+            return ast.unparse(node)
+        except Exception:
+            return ast.dump(node, annotate_fields=False, include_attributes=False)
+
+    def _inspect_memoization(
+        self,
+        func_node: ast.FunctionDef,
+        param_names: List[str],
+        worst_case_branches: int = 1,
+        eager_annotations: bool = True,
+        function_index: Optional[FunctionIndex] = None,
+        recursion_in_loop: bool = False,
+    ) -> Tuple[bool, Optional[str], bool, Optional[int], bool, str, List[str]]:
         """Detect proven memoization.
 
         Returns ``(has_memoization, state_space, is_bounded_cache,
@@ -1153,7 +1202,17 @@ class RecursionAnalyzer:
                             function_index=function_index,
                         )
                     ):
-                        return True, "Θ(1)", True, capacity, False
+                        return (
+                            True,
+                            "Θ(1)",
+                            True,
+                            capacity,
+                            False,
+                            "proven",
+                            [
+                                f"Bounded cache decorator '{origin}' retains the proven recursive working set (capacity {capacity})."
+                            ],
+                        )
                     uncredited_cache = (
                         capacity_kind == "bounded",
                         capacity if capacity_kind == "bounded" else None,
@@ -1247,33 +1306,685 @@ class RecursionAnalyzer:
                 is_bounded,
                 capacity if capacity_kind == "bounded" else None,
                 False,
+                "proven",
+                [
+                    f"Verified memoization decorator '{origin}' with proven origin and capacity."
+                ],
             )
 
-        # Check in-body cache access: memo[key], cache[key]
-        has_dict_lookup = False
-        has_dict_store = False
-        has_key_tuple = False
+        in_body = self._analyze_in_body_memoization(
+            func_node, param_names, eager_annotations
+        )
+        if in_body[0]:
+            # An unbounded explicit memo mapping is independent proof and is
+            # not masked by an uncredited bounded decorator on the same function.
+            return in_body[0], in_body[1], False, None, False, in_body[3], in_body[4]
+        if uncredited_cache is not None:
+            evidence = in_body[4] if in_body[3] == "ambiguous" else []
+            if not evidence:
+                evidence = [
+                    "A trusted bounded cache decorator is present, but eviction risk prevents crediting memoization."
+                ]
+            return (
+                False,
+                None,
+                uncredited_cache[0],
+                uncredited_cache[1],
+                True,
+                "ambiguous",
+                evidence,
+            )
+        return in_body[0], in_body[1], in_body[2], None, False, in_body[3], in_body[4]
 
-        for node in iter_execution_nodes(func_node.body, scope="function", eager_annotations=eager_annotations):
-            if isinstance(node, ast.Subscript):
-                if isinstance(node.value, ast.Name) and any(kw in node.value.id.lower() for kw in ("memo", "cache", "dp")):
-                    has_dict_lookup = True
-                    if isinstance(node.slice, ast.Tuple):
-                        has_key_tuple = True
+    def _analyze_in_body_memoization(
+        self,
+        func_node: ast.FunctionDef,
+        param_names: List[str],
+        eager_annotations: bool,
+    ) -> Tuple[bool, Optional[str], bool, str, List[str]]:
+        """Detect only coherent same-mapping in-body memoization patterns.
+
+        A cache proof requires one mapping name to be used by both a lookup and a
+        subscript store, with structurally matching keys tied to recursive state
+        and stored values that include recursive results. Incoherent or ambiguous
+        cache-like accesses preserve the ordinary recurrence and report diagnostics.
+        """
+        def is_cache_name(name: str) -> bool:
+            lowered = name.lower()
+            return any(kw in lowered for kw in ("memo", "cache", "dp"))
+
+        local_exprs: Dict[str, List[ast.expr]] = {}
+        for node in iter_execution_nodes(
+            func_node.body, scope="function", eager_annotations=eager_annotations
+        ):
+            if isinstance(node, ast.Assign):
+                for target in node.targets:
+                    if isinstance(target, ast.Name):
+                        local_exprs.setdefault(target.id, []).append(node.value)
+            elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value is not None:
+                local_exprs.setdefault(node.target.id, []).append(node.value)
+            elif isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name):
+                local_exprs.setdefault(node.target.id, []).append(node.value)
+
+        reads: Dict[str, List[Tuple[str, ast.expr]]] = {}
+        guards: Dict[str, List[Tuple[str, ast.expr]]] = {}
+        stores: Dict[str, List[Tuple[str, ast.expr, ast.expr, int]]] = {}
+        rebinds: Dict[str, List[int]] = {}
+
+        def add_read(map_name: str, key: ast.expr) -> None:
+            reads.setdefault(map_name, []).append((self._memo_key_dump(key), key))
+
+        def add_guard(map_name: str, key: ast.expr) -> None:
+            guards.setdefault(map_name, []).append((self._memo_key_dump(key), key))
+
+        def add_store(map_name: str, key: ast.expr, value: ast.expr, lineno: int) -> None:
+            stores.setdefault(map_name, []).append((self._memo_key_dump(key), key, value, lineno))
+
+        def add_rebind(name: str, lineno: int) -> None:
+            rebinds.setdefault(name, []).append(lineno)
+
+        def record_plain_target(target: ast.AST, lineno: int) -> None:
+            if isinstance(target, ast.Name) and is_cache_name(target.id):
+                add_rebind(target.id, lineno)
+            elif isinstance(target, (ast.Tuple, ast.List)):
+                for element in target.elts:
+                    if isinstance(element, ast.Name) and is_cache_name(element.id):
+                        add_rebind(element.id, lineno)
+
+        for node in iter_execution_nodes(
+            func_node.body, scope="function", eager_annotations=eager_annotations
+        ):
+            lineno = getattr(node, "lineno", getattr(func_node, "lineno", 1))
+            if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name):
+                if is_cache_name(node.value.id) and isinstance(node.ctx, ast.Load):
+                    add_read(node.value.id, node.slice)
+            elif isinstance(node, ast.Call):
+                func = node.func
+                if (
+                    isinstance(func, ast.Attribute)
+                    and func.attr == "get"
+                    and isinstance(func.value, ast.Name)
+                    and is_cache_name(func.value.id)
+                    and node.args
+                ):
+                    add_read(func.value.id, node.args[0])
+            elif isinstance(node, ast.Compare):
+                for op, comparator in zip(node.ops, node.comparators):
+                    if (
+                        isinstance(op, (ast.In, ast.NotIn))
+                        and isinstance(comparator, ast.Name)
+                        and is_cache_name(comparator.id)
+                    ):
+                        add_guard(comparator.id, node.left)
             elif isinstance(node, ast.Assign):
                 for target in node.targets:
-                    if isinstance(target, ast.Subscript) and isinstance(target.value, ast.Name):
-                        if any(kw in target.value.id.lower() for kw in ("memo", "cache", "dp")):
-                            has_dict_store = True
+                    if (
+                        isinstance(target, ast.Subscript)
+                        and isinstance(target.value, ast.Name)
+                        and is_cache_name(target.value.id)
+                    ):
+                        add_store(target.value.id, target.slice, node.value, lineno)
+                    else:
+                        record_plain_target(target, lineno)
+            elif isinstance(node, ast.AnnAssign):
+                if (
+                    isinstance(node.target, ast.Subscript)
+                    and isinstance(node.target.value, ast.Name)
+                    and is_cache_name(node.target.value.id)
+                    and node.value is not None
+                ):
+                    add_store(node.target.value.id, node.target.slice, node.value, lineno)
+                else:
+                    record_plain_target(node.target, lineno)
+            elif isinstance(node, ast.AugAssign):
+                record_plain_target(node.target, lineno)
+            elif isinstance(node, ast.Delete):
+                for target in node.targets:
+                    if isinstance(target, ast.Name):
+                        record_plain_target(target, lineno)
 
-        if has_dict_lookup and has_dict_store:
-            if has_key_tuple and any("cap" in p.lower() or "weight" in p.lower() for p in param_names):
-                return True, "Θ(n*W)", False, None, False
-            return True, "Θ(n)", False, None, False
+        read_maps = {name for name, entries in reads.items() if entries}
+        guard_maps = {name for name, entries in guards.items() if entries}
+        store_maps = {name for name, entries in stores.items() if entries}
+        lookup_maps = read_maps | guard_maps
+        active_maps = lookup_maps | store_maps
 
-        if uncredited_cache is not None:
-            return False, None, uncredited_cache[0], uncredited_cache[1], True
-        return False, None, False, None, False
+        if not active_maps:
+            return False, None, False, "none", []
+
+        def expr_depends_on_state(expr: ast.AST, visited: Set[str]) -> bool:
+            for sub in iter_execution_nodes(
+                [expr], scope="function", eager_annotations=eager_annotations
+            ):
+                if isinstance(sub, ast.Name):
+                    if sub.id in param_names:
+                        return True
+                    if sub.id in local_exprs and sub.id not in visited:
+                        if any(
+                            expr_depends_on_state(value, visited | {sub.id})
+                            for value in local_exprs[sub.id]
+                        ):
+                            return True
+            return False
+
+        def expr_contains_recursive_result(expr: ast.AST, visited: Set[str]) -> bool:
+            for sub in iter_execution_nodes(
+                [expr], scope="function", eager_annotations=eager_annotations
+            ):
+                if self._is_recursive_call(sub, func_node.name):
+                    return True
+                if isinstance(sub, ast.Name) and sub.id in local_exprs and sub.id not in visited:
+                    if any(
+                        expr_contains_recursive_result(value, visited | {sub.id})
+                        for value in local_exprs[sub.id]
+                    ):
+                        return True
+            return False
+
+        execution_nodes = list(iter_execution_nodes(
+            func_node.body, scope="function", eager_annotations=eager_annotations
+        ))
+        recursive_lines = [
+            getattr(node, "lineno", 10**9)
+            for node in execution_nodes
+            if self._is_recursive_call(node, func_node.name)
+        ]
+        first_recursive_line = min(recursive_lines) if recursive_lines else None
+
+        def is_direct_cache_read(node: ast.AST, target_map: str, target_key: str) -> bool:
+            if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name):
+                return (
+                    node.value.id == target_map
+                    and self._memo_key_dump(node.slice) == target_key
+                )
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "get"
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == target_map
+                and node.args
+            ):
+                return self._memo_key_dump(node.args[0]) == target_key
+            return False
+
+        # Control-flow-aware must-alias tracking. An alias is cache-derived at a
+        # use only when every path reaching that use last bound the name to a
+        # matching cache read. Branch and loop paths are joined by keeping only
+        # bindings proven on both sides, so reassignment, deletion, augmented
+        # assignment, and branch- or loop-local rebinding invalidate evidence.
+        env_snapshots: Dict[int, Dict[str, List[Tuple[str, str]]]] = {}
+
+        def cache_read_matches_in(expr: Optional[ast.expr]) -> List[Tuple[str, str]]:
+            if expr is None:
+                return []
+            matches: List[Tuple[str, str]] = []
+            for sub in iter_execution_nodes(
+                [expr], scope="function", eager_annotations=eager_annotations
+            ):
+                if (
+                    isinstance(sub, ast.Subscript)
+                    and isinstance(sub.value, ast.Name)
+                    and is_cache_name(sub.value.id)
+                ):
+                    matches.append((sub.value.id, self._memo_key_dump(sub.slice)))
+                elif (
+                    isinstance(sub, ast.Call)
+                    and isinstance(sub.func, ast.Attribute)
+                    and sub.func.attr == "get"
+                    and isinstance(sub.func.value, ast.Name)
+                    and is_cache_name(sub.func.value.id)
+                    and sub.args
+                ):
+                    matches.append(
+                        (sub.func.value.id, self._memo_key_dump(sub.args[0]))
+                    )
+            return matches
+
+        def clear_target(env: Dict[str, List[Tuple[str, str]]], target: ast.AST) -> None:
+            if isinstance(target, ast.Name):
+                env.pop(target.id, None)
+            elif isinstance(target, (ast.Tuple, ast.List)):
+                for element in target.elts:
+                    clear_target(env, element)
+
+        def assign_target(
+            env: Dict[str, List[Tuple[str, str]]],
+            target: ast.AST,
+            matches: List[Tuple[str, str]],
+        ) -> None:
+            if isinstance(target, ast.Name):
+                if matches:
+                    env[target.id] = list(dict.fromkeys(matches))
+                else:
+                    env.pop(target.id, None)
+            else:
+                clear_target(env, target)
+
+        def join_env(
+            left: Dict[str, List[Tuple[str, str]]],
+            right: Dict[str, List[Tuple[str, str]]],
+        ) -> Dict[str, List[Tuple[str, str]]]:
+            joined: Dict[str, List[Tuple[str, str]]] = {}
+            for name in set(left) & set(right):
+                common = [m for m in left[name] if m in right[name]]
+                if common:
+                    joined[name] = common
+            return joined
+
+        def snapshot_tree(nodes: List[ast.AST], env: Dict[str, List[Tuple[str, str]]]) -> None:
+            snapshot = {name: list(matches) for name, matches in env.items() if matches}
+            for root in nodes:
+                if root is None:
+                    continue
+                env_snapshots[id(root)] = snapshot
+                for sub in iter_execution_nodes(
+                    [root], scope="function", eager_annotations=eager_annotations
+                ):
+                    env_snapshots[id(sub)] = snapshot
+
+        def apply_named_exprs(
+            expr: Optional[ast.AST], env: Dict[str, List[Tuple[str, str]]]
+        ) -> None:
+            if expr is None:
+                return
+            for sub in iter_execution_nodes(
+                [expr], scope="function", eager_annotations=eager_annotations
+            ):
+                if isinstance(sub, ast.NamedExpr):
+                    assign_target(env, sub.target, cache_read_matches_in(sub.value))
+
+        try_types: Tuple[type, ...] = (
+            (ast.Try, ast.TryStar) if hasattr(ast, "TryStar") else (ast.Try,)
+        )
+
+        def pattern_names(pattern: ast.AST) -> List[str]:
+            names: List[str] = []
+            for sub in ast.walk(pattern):
+                if isinstance(sub, ast.MatchAs) and sub.name:
+                    names.append(sub.name)
+                elif isinstance(sub, ast.MatchStar) and sub.name:
+                    names.append(sub.name)
+                elif isinstance(sub, ast.MatchMapping) and sub.rest:
+                    names.append(sub.rest)
+            return names
+
+        def block_env(
+            stmts: List[ast.stmt], env: Dict[str, List[Tuple[str, str]]]
+        ) -> Dict[str, List[Tuple[str, str]]]:
+            current = dict(env)
+            for stmt in stmts:
+                current = statement_env(stmt, current)
+            return current
+
+        def statement_env(
+            node: ast.AST, env: Dict[str, List[Tuple[str, str]]]
+        ) -> Dict[str, List[Tuple[str, str]]]:
+            current = dict(env)
+            if isinstance(node, ast.Assign):
+                snapshot_tree([node.value], current)
+                apply_named_exprs(node.value, current)
+                read_matches = cache_read_matches_in(node.value)
+                for target in node.targets:
+                    assign_target(current, target, read_matches)
+            elif isinstance(node, ast.AnnAssign):
+                if node.value is not None:
+                    snapshot_tree([node.value], current)
+                    apply_named_exprs(node.value, current)
+                assign_target(current, node.target, cache_read_matches_in(node.value))
+            elif isinstance(node, ast.AugAssign):
+                snapshot_tree([node.value], current)
+                apply_named_exprs(node.value, current)
+                clear_target(current, node.target)
+            elif isinstance(node, ast.Delete):
+                for target in node.targets:
+                    clear_target(current, target)
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    bound = alias.asname or alias.name.split(".", 1)[0]
+                    current.pop(bound, None)
+            elif isinstance(node, ast.ImportFrom):
+                for alias in node.names:
+                    if alias.name == "*":
+                        # A wildcard import can rebind any local name.
+                        current.clear()
+                        break
+                    current.pop(alias.asname or alias.name, None)
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                # Defining a nested function or class rebinds its name in this scope;
+                # its body belongs to another scope and does not run here.
+                current.pop(node.name, None)
+            elif isinstance(node, ast.Return):
+                if node.value is not None:
+                    snapshot_tree([node.value], current)
+                    apply_named_exprs(node.value, current)
+            elif isinstance(node, ast.Expr):
+                snapshot_tree([node.value], current)
+                apply_named_exprs(node.value, current)
+            elif isinstance(node, ast.Assert):
+                snapshot_tree([node.test], current)
+                apply_named_exprs(node.test, current)
+            elif isinstance(node, ast.Raise) and node.exc is not None:
+                snapshot_tree([node.exc], current)
+                apply_named_exprs(node.exc, current)
+            elif isinstance(node, ast.If):
+                snapshot_tree([node.test], current)
+                apply_named_exprs(node.test, current)
+                body_env = block_env(node.body, current)
+                else_env = block_env(node.orelse, current)
+                return join_env(body_env, else_env)
+            elif isinstance(node, ast.While):
+                snapshot_tree([node.test], current)
+                apply_named_exprs(node.test, current)
+                body_env = block_env(node.body, current)
+                after_loop = join_env(current, body_env)
+                else_env = block_env(node.orelse, after_loop)
+                return join_env(after_loop, else_env)
+            elif isinstance(node, (ast.For, ast.AsyncFor)):
+                snapshot_tree([node.iter], current)
+                apply_named_exprs(node.iter, current)
+                loop_entry = dict(current)
+                clear_target(loop_entry, node.target)
+                body_env = block_env(node.body, loop_entry)
+                after_loop = join_env(current, body_env)
+                else_env = block_env(node.orelse, after_loop)
+                return join_env(after_loop, else_env)
+            elif isinstance(node, (ast.With, ast.AsyncWith)):
+                for item in node.items:
+                    snapshot_tree([item.context_expr], current)
+                    apply_named_exprs(item.context_expr, current)
+                    if item.optional_vars is not None:
+                        clear_target(current, item.optional_vars)
+                return block_env(node.body, current)
+            elif isinstance(node, try_types):
+                body_env = block_env(node.body, current)
+                normal_env = block_env(node.orelse, body_env)
+                outcomes = [normal_env]
+                for handler in node.handlers:
+                    handler_env = dict(join_env(current, body_env))
+                    if handler.type is not None:
+                        snapshot_tree([handler.type], handler_env)
+                    if handler.name:
+                        handler_env.pop(handler.name, None)
+                    outcomes.append(block_env(handler.body, handler_env))
+                merged = outcomes[0]
+                for outcome in outcomes[1:]:
+                    merged = join_env(merged, outcome)
+                return block_env(node.finalbody, merged)
+            elif isinstance(node, ast.Match):
+                snapshot_tree([node.subject], current)
+                apply_named_exprs(node.subject, current)
+                outcomes = [current]
+                for case in node.cases:
+                    case_env = dict(current)
+                    for name in pattern_names(case.pattern):
+                        case_env.pop(name, None)
+                    if case.guard is not None:
+                        snapshot_tree([case.guard], case_env)
+                        apply_named_exprs(case.guard, case_env)
+                    outcomes.append(block_env(case.body, case_env))
+                merged = outcomes[0]
+                for outcome in outcomes[1:]:
+                    merged = join_env(merged, outcome)
+                return merged
+            return current
+
+        block_env(func_node.body, {})
+
+        def alias_matches_at(name: str, use_node: ast.AST) -> List[Tuple[str, str]]:
+            snapshot = env_snapshots.get(id(use_node))
+            if snapshot is None:
+                return []
+            return snapshot.get(name, [])
+
+        def expr_is_cache_derived(
+            expr: Optional[ast.expr],
+            target_map: str,
+            target_key: str,
+        ) -> bool:
+            if expr is None:
+                return False
+            snapshot = env_snapshots.get(id(expr), {})
+            for sub in iter_execution_nodes(
+                [expr], scope="function", eager_annotations=eager_annotations
+            ):
+                if is_direct_cache_read(sub, target_map, target_key):
+                    return True
+                if isinstance(sub, ast.Name) and any(
+                    m == target_map and k == target_key
+                    for m, k in snapshot.get(sub.id, [])
+                ):
+                    return True
+            return False
+
+        def subtree_has_recursive_call(nodes: List[ast.AST]) -> bool:
+            return any(
+                self._is_recursive_call(sub, func_node.name)
+                for root in nodes
+                for sub in iter_execution_nodes(
+                    [root], scope="function", eager_annotations=eager_annotations
+                )
+            )
+
+        def subtree_has_store(
+            nodes: List[ast.AST], target_map: str, target_key: str
+        ) -> bool:
+            for root in nodes:
+                for sub in iter_execution_nodes(
+                    [root], scope="function", eager_annotations=eager_annotations
+                ):
+                    if isinstance(sub, ast.Assign):
+                        targets = sub.targets
+                    elif isinstance(sub, ast.AnnAssign):
+                        targets = [sub.target]
+                    else:
+                        continue
+                    for target in targets:
+                        if (
+                            isinstance(target, ast.Subscript)
+                            and isinstance(target.value, ast.Name)
+                            and target.value.id == target_map
+                            and self._memo_key_dump(target.slice) == target_key
+                        ):
+                            return True
+            return False
+
+        def branch_has_safe_cached_return(
+            nodes: List[ast.AST], target_map: str, target_key: str
+        ) -> bool:
+            if subtree_has_recursive_call(nodes):
+                return False
+            for root in nodes:
+                for sub in iter_execution_nodes(
+                    [root], scope="function", eager_annotations=eager_annotations
+                ):
+                    if isinstance(sub, ast.Return) and expr_is_cache_derived(
+                        sub.value,
+                        target_map,
+                        target_key,
+                    ):
+                        return True
+            return False
+
+        def has_effective_lookup(target_map: str, target_key: str) -> bool:
+            """Prove the cache read guards a path that returns without recursive work."""
+            if first_recursive_line is None:
+                return True
+
+            def has_later_cached_return(after_line: int) -> bool:
+                return any(
+                    isinstance(sub, ast.Return)
+                    and getattr(sub, "lineno", 0) > after_line
+                    and expr_is_cache_derived(
+                        sub.value,
+                        target_map,
+                        target_key,
+                    )
+                    for sub in execution_nodes
+                )
+
+            for node in execution_nodes:
+                if not isinstance(node, ast.If):
+                    continue
+                if getattr(node, "lineno", 10**9) >= first_recursive_line:
+                    continue
+                test_nodes = list(iter_execution_nodes(
+                    [node.test], scope="function", eager_annotations=eager_annotations
+                ))
+                membership_ops = [
+                    sub.ops[0]
+                    for sub in test_nodes
+                    if isinstance(sub, ast.Compare)
+                    and len(sub.ops) == 1
+                    and isinstance(sub.ops[0], (ast.In, ast.NotIn))
+                    and isinstance(sub.comparators[0], ast.Name)
+                    and sub.comparators[0].id == target_map
+                    and self._memo_key_dump(sub.left) == target_key
+                ]
+                if membership_ops:
+                    if isinstance(membership_ops[0], ast.In) and branch_has_safe_cached_return(
+                        node.body, target_map, target_key
+                    ):
+                        return True
+                    if (
+                        isinstance(membership_ops[0], ast.NotIn)
+                        and subtree_has_recursive_call(node.body)
+                        and subtree_has_store(node.body, target_map, target_key)
+                        and has_later_cached_return(
+                            getattr(node, "end_lineno", node.lineno)
+                        )
+                    ):
+                        return True
+
+                test_uses_value = any(
+                    is_direct_cache_read(sub, target_map, target_key)
+                    or (
+                        isinstance(sub, ast.Name)
+                        and any(
+                            m == target_map and k == target_key
+                            for m, k in alias_matches_at(sub.id, node.test)
+                        )
+                    )
+                    for sub in test_nodes
+                )
+                if not test_uses_value:
+                    continue
+                if branch_has_safe_cached_return(node.body, target_map, target_key):
+                    return True
+                if branch_has_safe_cached_return(node.orelse, target_map, target_key):
+                    return True
+                if (
+                    (
+                        subtree_has_recursive_call(node.body)
+                        and subtree_has_store(node.body, target_map, target_key)
+                    )
+                    or (
+                        subtree_has_recursive_call(node.orelse)
+                        and subtree_has_store(node.orelse, target_map, target_key)
+                    )
+                ) and has_later_cached_return(getattr(node, "end_lineno", node.lineno)):
+                    return True
+            return False
+
+        coherent: List[Tuple[str, ast.expr]] = []
+        ambiguity_reasons: List[str] = []
+
+        if lookup_maps and store_maps and (lookup_maps != store_maps or not (lookup_maps & store_maps)):
+            ambiguity_reasons.append(
+                "Ambiguous memoization pattern: cache-like reads/guards target "
+                f"{sorted(lookup_maps)} while stores target {sorted(store_maps)}; "
+                "reads and writes must use the same mapping."
+            )
+
+        for map_name in sorted(active_maps):
+            map_reads = reads.get(map_name, [])
+            map_guards = guards.get(map_name, [])
+            map_stores = stores.get(map_name, [])
+
+            if map_name in rebinds and (map_reads or map_guards or map_stores):
+                ambiguity_reasons.append(
+                    f"Ambiguous memoization pattern: mapping '{map_name}' is rebound by an ordinary assignment inside the function."
+                )
+                continue
+
+            if not map_stores:
+                ambiguity_reasons.append(
+                    f"Ambiguous memoization pattern: mapping '{map_name}' is read/checked but never populated by a subscript store."
+                )
+                continue
+
+            if not map_reads:
+                ambiguity_reasons.append(
+                    f"Ambiguous memoization pattern: mapping '{map_name}' is written but never read as a cached value."
+                )
+                continue
+
+            if guard_maps and guard_maps != {map_name}:
+                ambiguity_reasons.append(
+                    f"Ambiguous memoization pattern: membership guards target {sorted(guard_maps)} "
+                    f"instead of the stored mapping '{map_name}'."
+                )
+                continue
+
+            lookup_entries = map_reads + map_guards
+            key_dumps = {dump for dump, _ in lookup_entries} | {dump for dump, _, _, _ in map_stores}
+            if len(key_dumps) != 1:
+                snippets = []
+                for _, key in lookup_entries:
+                    snippets.append(self._memo_key_snippet(key))
+                for _, key, _, _ in map_stores:
+                    snippets.append(self._memo_key_snippet(key))
+                unique_snippets = list(dict.fromkeys(snippets))
+                ambiguity_reasons.append(
+                    f"Ambiguous memoization pattern: mapping '{map_name}' uses mismatched lookup/store keys "
+                    f"({', '.join(unique_snippets)})."
+                )
+                continue
+
+            _, key_node = map_reads[0]
+            if not expr_depends_on_state(key_node, set()):
+                ambiguity_reasons.append(
+                    f"Ambiguous memoization pattern: key '{self._memo_key_snippet(key_node)}' for mapping '{map_name}' "
+                    "does not depend on a recursive state parameter."
+                )
+                continue
+
+            if not all(
+                expr_contains_recursive_result(value, set())
+                for _, _, value, _ in map_stores
+            ):
+                ambiguity_reasons.append(
+                    f"Ambiguous memoization pattern: stores into mapping '{map_name}' do not include a recursive call "
+                    f"to '{func_node.name}'."
+                )
+                continue
+
+            key_dump = next(iter(key_dumps))
+            if not has_effective_lookup(map_name, key_dump):
+                ambiguity_reasons.append(
+                    f"Ambiguous memoization pattern: cache lookup on mapping '{map_name}' "
+                    "is not used on a return or control-flow path that avoids recursive work."
+                )
+                continue
+
+            coherent.append((map_name, key_node))
+
+        if coherent:
+            map_name, key_node = sorted(coherent, key=lambda item: item[0])[0]
+            evidence = [
+                f"In-body memoization mapping '{map_name}' has matching lookup/store keys "
+                f"'{self._memo_key_snippet(key_node)}' and stores recursive-result values."
+            ]
+            if any("cap" in p.lower() or "weight" in p.lower() for p in param_names) and isinstance(key_node, ast.Tuple):
+                return True, "Θ(n*W)", False, "proven", evidence
+            return True, "Θ(n)", False, "proven", evidence
+
+        deduped_reasons = list(dict.fromkeys(ambiguity_reasons))
+        if not deduped_reasons:
+            deduped_reasons = [
+                "Ambiguous memoization pattern: cache-like mapping accesses do not form a coherent same-mapping lookup/store proof."
+            ]
+        return False, None, False, "ambiguous", deduped_reasons
 
     def _analyze_argument_transformations(
         self,

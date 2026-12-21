@@ -43,6 +43,38 @@ describe('Workflow Integration & Security Contract Tests', () => {
     assert.doesNotMatch(labeler, /pull_request_target/);
     assert.match(labeler, /workflow_call:/);
     assert.match(labeler, /workflow_dispatch:/);
+
+    // Reusable calls receive a string; manual dispatch retains its numeric input.
+    const workflowCallBlock = labeler.match(/workflow_call:\s*inputs:([\s\S]*?)(?=\n  workflow_dispatch:)/)?.[1] || '';
+    const workflowDispatchBlock = labeler.match(/workflow_dispatch:\s*inputs:([\s\S]*?)(?=\n[^ ]|\s*$)/)?.[1] || '';
+    assert.match(workflowCallBlock, /pr_number:[\s\S]*?type:\s*string/);
+    assert.match(workflowDispatchBlock, /pr_number:[\s\S]*?type:\s*number/);
+
+    const callerLabelerJob = policy.match(/label-pr:[\s\S]*?(?=\n  validate-policy:)/)?.[0] || '';
+    assert.match(callerLabelerJob, /pr_number:\s*\$\{\{\s*format\('\{0\}',\s*github\.event\.pull_request\.number\s*\|\|\s*inputs\.pr_number\)\s*\}\}/);
+
+    const numericCallInput = labeler.replace(
+      /(workflow_call:[\s\S]*?pr_number:[\s\S]*?type:)\s*string/,
+      '$1 number'
+    );
+    assert.equal(validateWorkflowContent('pull-request-labeler.yml', numericCallInput).valid, false);
+
+    const stringDispatchInput = labeler.replace(
+      /(workflow_dispatch:[\s\S]*?pr_number:[\s\S]*?type:)\s*number/,
+      '$1 string'
+    );
+    assert.equal(validateWorkflowContent('pull-request-labeler.yml', stringDispatchInput).valid, false);
+
+    const unnormalizedCaller = policy.replace(
+      /format\('\{0\}',\s*github\.event\.pull_request\.number\s*\|\|\s*inputs\.pr_number\)/,
+      'github.event.pull_request.number || inputs.pr_number'
+    );
+    assert.equal(
+      validateWorkflowContent('pull-request-policy.yml', unnormalizedCaller).valid,
+      false,
+      'Caller validation must reject an unnormalized PR number'
+    );
+
     assert.match(labeler, /node \.github\/scripts\/pr-labeler\.mjs/);
     assert.match(labeler, /ref:\s*\$\{\{\s*github\.base_ref\s*\|\|\s*github\.event\.repository\.default_branch\s*\}\}/);
 

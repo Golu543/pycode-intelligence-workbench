@@ -261,6 +261,9 @@ class ComplexityAnalyzer:
             rec_info = RecurrenceInfo(
                 present=True,
                 expression=rel.recurrence_str,
+                has_memoization=rel.has_memoization,
+                memoization_status=rel.memoization_status,
+                memoization_evidence=rel.memoization_evidence,
                 is_solved=rel.is_solved,
                 branching_factor=rel.branching_factor,
                 total_call_sites=rel.total_call_sites,

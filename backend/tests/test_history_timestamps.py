@@ -168,3 +168,31 @@ def test_history_detail_endpoint_returns_offset_aware_created_at(client: TestCli
     raw = response.json()["created_at"]
     assert raw.endswith(("+00:00", "Z")), f"expected a UTC offset, got {raw!r}"
     assert datetime.fromisoformat(raw.replace("Z", "+00:00")) == instant
+
+def test_history_detail_handles_legacy_and_malformed_analysis_snapshots(
+    client: TestClient, db_session, dev_user_id
+):
+    """Legacy or malformed snapshots are returned as unavailable, not fabricated."""
+    legacy_id, _ = _make_submission_and_result(user_id=dev_user_id)
+
+    malformed_id, malformed_result_id = _make_submission_and_result(
+        user_id=dev_user_id
+    )
+    malformed_result = (
+        db_session.query(AnalysisResult)
+        .filter_by(id=malformed_result_id)
+        .one()
+    )
+    malformed_result.analysis_snapshot = {
+        "schema_version": "1.0.0",
+        "analysis": [],
+    }
+    db_session.commit()
+
+    legacy_response = client.get(f"/api/history/{legacy_id}")
+    assert legacy_response.status_code == 200
+    assert legacy_response.json()["analysis_snapshot"] is None
+
+    malformed_response = client.get(f"/api/history/{malformed_id}")
+    assert malformed_response.status_code == 200
+    assert malformed_response.json()["analysis_snapshot"] is None

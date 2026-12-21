@@ -18,7 +18,7 @@ BACKEND_DIR = Path(__file__).resolve().parents[1]
 PRE_AUTH_REVISION = "d8912ef54321"
 PROVENANCE_REVISION = "baf001584dee"
 AUTH_REVISION = "5f3c9a1d7e42"
-HEAD_REVISION = "9a4e7c2b1d08"
+HEAD_REVISION = "e210a6b9c4d1"
 
 
 def _run_alembic(db_path: Path, *args: str) -> subprocess.CompletedProcess:
@@ -59,7 +59,8 @@ def test_auth_migration_follows_the_merged_provenance_revision(tmp_path):
     parentage = f"{PROVENANCE_REVISION} -> {AUTH_REVISION}"
     assert any(parentage in line for line in result.stdout.splitlines()), result.stdout
     assert f"{PRE_AUTH_REVISION} -> {PROVENANCE_REVISION}" in result.stdout
-    assert f"{AUTH_REVISION} -> {HEAD_REVISION}" in result.stdout
+    assert f"{AUTH_REVISION} -> 9a4e7c2b1d08" in result.stdout
+    assert f"9a4e7c2b1d08 -> {HEAD_REVISION}" in result.stdout
 
 
 @pytest.fixture
