@@ -4387,7 +4387,7 @@ class CostComposer:
             if (
                 site.call_node is not None
                 and isinstance(site.call_node.func, ast.Attribute)
-                and site.callee_name in {"clear", "sort"}
+                and (site.callee_name in {"clear", "sort"} or site.callee_name in STRING_METHODS)
             ):
                 reason = f"Cost of custom method '{site.callee_name}' requires receiver-specific evidence"
                 return ComplexityClass.unknown(reason), False, reason
