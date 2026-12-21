@@ -299,3 +299,29 @@ class Child(Base):
     site = _site_for(graph, "Child.execute", "run")
     assert not site.is_resolved
     assert site.unresolved_reason == "dynamic_dispatch:run"
+
+
+def test_inherited_container_named_methods_keep_source_targets():
+    tree = __import__("ast").parse("""
+class Base:
+    def append(self, value):
+        return value
+
+    def clear(self):
+        pass
+
+class Child(Base):
+    pass
+
+def invoke(value: Child):
+    value.append(1)
+    value.clear()
+""")
+    index = FunctionIndex.from_ast(tree)
+    graph = CallGraph(index)
+
+    for name in ("append", "clear"):
+        site = _site_for(graph, "invoke", name)
+        assert site.is_resolved
+        assert not site.is_builtin
+        assert site.callee_id == _method(index, f"Base.{name}").func_id
