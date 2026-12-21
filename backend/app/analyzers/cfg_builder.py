@@ -229,6 +229,18 @@ class _TryContext:
     def __init__(self, handlers, is_star: bool):
         self.handlers = handlers
         self.is_star = is_star
+        # except* handlers and unmatched subgroups share a deferred final
+        # exception outcome that is dispatched after all clauses complete.
+        self.outcome_blocks: List[str] = []
+        self.outcome_roots: List[ExceptionComposition] = []
+        self.outcome_uncertain: bool = False
+
+
+class _StarHandlerCapture:
+    def __init__(self, context: _TryContext, boundary_try_depth: int, lineno: Optional[int]):
+        self.context = context
+        self.boundary_try_depth = boundary_try_depth
+        self.lineno = lineno
 
 
 class _CleanupContext:
@@ -237,10 +249,12 @@ class _CleanupContext:
         loop_depth: int,
         try_depth: int = 0,
         edge_type: str = "finally_cleanup",
+        owner_try: Optional[_TryContext] = None,
     ):
         self.loop_depth = loop_depth
         self.try_depth = try_depth
         self.edge_type = edge_type
+        self.owner_try = owner_try
         # Maps (edge_type, target_id, label, target_try_depth) -> list of source block_ids
         self.pending_transfers: Dict[Tuple[str, str, str, Optional[int]], List[str]] = {}
 
@@ -284,6 +298,7 @@ class CFGBuilder:
         self.loop_stack: List[_LoopContext] = []
         self.try_stack: List[_TryContext] = []
         self.cleanup_stack: List[_CleanupContext] = []
+        self.star_capture_stack: List[_StarHandlerCapture] = []
         self.decision_points: Dict[str, int] = {}
         self.limitations: List[str] = []
         self.expr_temp_counter = 0
@@ -1228,6 +1243,28 @@ class CFGBuilder:
         is_loop_transfer: bool = False,
         target_try_depth: Optional[int] = None,
     ) -> None:
+        capture = self.star_capture_stack[-1] if self.star_capture_stack else None
+        if capture is not None and target_id in capture.context.outcome_blocks:
+            # Handler exceptions go to their deferred outcome before the try's
+            # surrounding finally blocks. Cleanups inside the handler still run.
+            top = self.cleanup_stack[-1] if self.cleanup_stack else None
+            if top is not None and top.edge_type == "with_cleanup":
+                top.add_pending(curr.block_id, edge_type, target_id, label, target_try_depth)
+                return
+            if top is not None and top.owner_try is not None:
+                owner_depth = next(
+                    (
+                        depth
+                        for depth, candidate in enumerate(self.try_stack, start=1)
+                        if candidate is top.owner_try
+                    ),
+                    None,
+                )
+                if owner_depth is not None and owner_depth > capture.boundary_try_depth:
+                    top.add_pending(curr.block_id, edge_type, target_id, label, target_try_depth)
+                    return
+            self._add_edge(curr.block_id, target_id, edge_type=edge_type, label=label)
+            return
         ctx = self._active_cleanup_for_transfer(is_loop_transfer, target_try_depth=target_try_depth)
         if ctx is not None:
             ctx.add_pending(curr.block_id, edge_type, target_id, label, target_try_depth)
@@ -1340,20 +1377,195 @@ class CFGBuilder:
             unknown_children=node.unknown_children,
         )
 
-    def _route_candidate_residual(self, block: BasicBlock, outer_depth: int) -> None:
-        """Conservatively propagate a residual/unknown group to outer scopes."""
-        for depth in range(outer_depth, 0, -1):
+    def _ensure_star_outcome_blocks(self, context: _TryContext, lineno: Optional[int]) -> List[str]:
+        if not context.outcome_blocks:
+            outcome = self._create_block(
+                block_type="except_group_residual",
+                label="except* handler outcome",
+                lineno=lineno,
+            )
+            context.outcome_blocks.append(outcome.block_id)
+        return list(context.outcome_blocks)
+
+    def _route_to_capture_outcome(
+        self,
+        capture: _StarHandlerCapture,
+        block: BasicBlock,
+        roots: Optional[List[ExceptionComposition]],
+        uncertain: bool,
+        lineno: Optional[int],
+    ) -> None:
+        context = capture.context
+        if uncertain:
+            context.outcome_uncertain = True
+        for root in roots or []:
+            if root not in context.outcome_roots:
+                if context.outcome_roots:
+                    context.outcome_uncertain = True
+                    self._add_limitation(
+                        "Multiple handler-raised or residual exceptions may combine in an ExceptionGroup"
+                    )
+                context.outcome_roots.append(root)
+        for target_id in self._ensure_star_outcome_blocks(context, lineno):
+            self._route_abrupt_transfer(
+                block,
+                "except_group_residual",
+                target_id,
+                "except_group_residual (handler outcome)",
+            )
+        self._add_limitation(
+            "Exceptions raised in except* handlers are combined with the final exception-group outcome"
+        )
+
+    def _dispatch_exception(
+        self,
+        transfer_source: BasicBlock,
+        residual_roots: Optional[List[ExceptionComposition]],
+        uncertain: bool,
+        max_depth: int,
+        boundary_depth: int,
+    ) -> Tuple[str, BasicBlock]:
+        """Route an exception through try contexts deeper than ``boundary_depth``.
+
+        Returns ``(status, source)`` where status is ``handled``, ``deferred``
+        (stored on an ``except*`` final-outcome block), or ``unhandled``.
+        """
+        for depth in range(max_depth, boundary_depth, -1):
             context = self.try_stack[depth - 1]
-            edge_type = "except_group_match" if context.is_star else "except_dispatch"
-            for _handler, target in context.handlers:
+            if context.is_star:
+                statuses = []
+                for handler, target in context.handlers:
+                    if self.exception_types is not None:
+                        resolved, ids, invalid = self.exception_types.resolve_except_star_handler_types(
+                            handler, self.exception_scope
+                        )
+                    else:
+                        resolved, ids, invalid = False, None, False
+                    statuses.append((handler, target, resolved, ids, invalid))
+                first_invalid = next(
+                    (
+                        index
+                        for index, (_h, _t, resolved, _ids, invalid) in enumerate(statuses)
+                        if resolved and invalid
+                    ),
+                    None,
+                )
+                active_statuses = statuses[:first_invalid] if first_invalid is not None else statuses
+                if first_invalid is not None:
+                    self._add_limitation(
+                        "except* handlers cannot catch exception-group classes; invalid handler types raise TypeError"
+                    )
+                    uncertain = True
+                unresolved = any(
+                    not resolved for _h, _t, resolved, _ids, _inv in active_statuses
+                )
+                if uncertain or residual_roots is None or unresolved:
+                    uncertain = True
+                    self._add_limitation(
+                        "Exception-group subgroup composition or handler matching could not be resolved statically"
+                    )
+                    for _handler, target, _resolved, _ids, _invalid in active_statuses:
+                        self._route_abrupt_transfer(
+                            transfer_source,
+                            "except_group_match",
+                            target,
+                            "except_group_match (candidate)",
+                            target_try_depth=depth,
+                        )
+                    residual_block = self._create_block(
+                        block_type="except_group_residual",
+                        label="except* residual (candidate)",
+                        lineno=transfer_source.lineno,
+                    )
+                    self._route_abrupt_transfer(
+                        transfer_source,
+                        "except_group_residual",
+                        residual_block.block_id,
+                        "except_group_residual (candidate)",
+                        target_try_depth=depth,
+                    )
+                    context.outcome_blocks.append(residual_block.block_id)
+                    context.outcome_uncertain = True
+                    return "deferred", residual_block
+
+                residual = list(residual_roots)
+                matched_any = False
+                for _handler, target, _resolved, ids, _invalid in active_statuses:
+                    if ids is None:
+                        if residual:
+                            matched_any = True
+                            residual = []
+                            self._route_abrupt_transfer(
+                                transfer_source,
+                                "except_group_match",
+                                target,
+                                "except_group_match (matched)",
+                                target_try_depth=depth,
+                            )
+                        continue
+                    handler_matched = False
+                    next_residual = []
+                    for root in residual:
+                        matched, remainder = self._consume_composition(ids, root)
+                        handler_matched = handler_matched or matched
+                        if remainder is not None:
+                            next_residual.append(remainder)
+                    if handler_matched:
+                        matched_any = True
+                        residual = next_residual
+                        self._route_abrupt_transfer(
+                            transfer_source,
+                            "except_group_match",
+                            target,
+                            "except_group_match (matched)",
+                            target_try_depth=depth,
+                        )
+                if residual:
+                    residual_block = self._create_block(
+                        block_type="except_group_residual",
+                        label="except* residual",
+                        lineno=transfer_source.lineno,
+                    )
+                    self._route_abrupt_transfer(
+                        transfer_source,
+                        "except_group_residual",
+                        residual_block.block_id,
+                        "except_group_residual (residual)",
+                        target_try_depth=depth,
+                    )
+                    context.outcome_blocks.append(residual_block.block_id)
+                    for root in residual:
+                        if root not in context.outcome_roots:
+                            context.outcome_roots.append(root)
+                    return "deferred", residual_block
+                if matched_any or not residual_roots:
+                    return "handled", transfer_source
+                continue
+
+            if residual_roots is None:
+                handler_ancestors = None
+            else:
+                handler_ancestors = residual_roots
+
+            for handler, target in context.handlers:
+                if handler_ancestors is None:
+                    match = None
+                else:
+                    match = self._residual_handler_matches(handler, handler_ancestors)
+                if match is False:
+                    continue
+                if match is None:
+                    uncertain = True
+                    self._add_limitation("Explicit exception type or handler order could not be resolved statically")
                 self._route_abrupt_transfer(
-                    block,
-                    edge_type,
-                    target,
-                    f"{edge_type} (candidate)",
+                    transfer_source, "except_dispatch", target,
+                    "except_dispatch (candidate)" if uncertain else "except_dispatch (matched)",
                     target_try_depth=depth,
                 )
-        self._route_abrupt_transfer(block, "raise", self.exit_id, "raise (residual candidate)")
+                if match is True:
+                    return "handled", transfer_source
+
+        return "unhandled", transfer_source
 
     def _locate_raise_expression(self, stmt: ast.Raise, curr: BasicBlock) -> BasicBlock:
         """Place the raise in its own block when a try context is active."""
@@ -1385,135 +1597,27 @@ class CFGBuilder:
         residual_roots: Optional[List[ExceptionComposition]] = (
             [composition] if composition is not None and not self._composition_unknown(composition) else None
         )
-        transfer_source = curr
-        created_star_residual = False
-
-        for depth in range(len(self.try_stack), 0, -1):
-            context = self.try_stack[depth - 1]
-            if context.is_star:
-                resolved_handlers = []
-                for handler, target in context.handlers:
-                    resolved, ids = (
-                        self.exception_types.resolve_handler_types(handler, self.exception_scope)
-                        if self.exception_types is not None
-                        else (False, None)
-                    )
-                    if not resolved:
-                        break
-                    resolved_handlers.append((handler, target, ids))
-                else:
-                    resolved_handlers = list(resolved_handlers)
-
-                if uncertain or residual_roots is None or len(resolved_handlers) != len(context.handlers):
-                    uncertain = True
-                    self._add_limitation(
-                        "Exception-group subgroup composition or handler matching could not be resolved statically"
-                    )
-                    for _handler, target, _ids in (
-                        resolved_handlers
-                        if len(resolved_handlers) == len(context.handlers)
-                        else [(h, t, None) for h, t in context.handlers]
-                    ):
-                        self._route_abrupt_transfer(
-                            transfer_source,
-                            "except_group_match",
-                            target,
-                            "except_group_match (candidate)",
-                            target_try_depth=depth,
-                        )
-                    residual_block = self._create_block(
-                        block_type="except_group_residual",
-                        label="except* residual (candidate)",
-                        lineno=stmt.lineno,
-                    )
-                    self._route_abrupt_transfer(
-                        transfer_source,
-                        "except_group_residual",
-                        residual_block.block_id,
-                        "except_group_residual (candidate)",
-                        target_try_depth=depth,
-                    )
-                    transfer_source = residual_block
-                    created_star_residual = True
-                    continue
-
-                residual = list(residual_roots)
-                matched_any = False
-                for _handler, target, ids in resolved_handlers:
-                    if ids is None:
-                        if residual:
-                            matched_any = True
-                            residual = []
-                            self._route_abrupt_transfer(
-                                transfer_source,
-                                "except_group_match",
-                                target,
-                                "except_group_match (matched)",
-                                target_try_depth=depth,
-                            )
-                        continue
-                    handler_matched = False
-                    next_residual = []
-                    for root in residual:
-                        matched, remainder = self._consume_composition(ids, root)
-                        handler_matched = handler_matched or matched
-                        if remainder is not None:
-                            next_residual.append(remainder)
-                    if handler_matched:
-                        matched_any = True
-                        residual = next_residual
-                        self._route_abrupt_transfer(
-                            transfer_source,
-                            "except_group_match",
-                            target,
-                            "except_group_match (matched)",
-                            target_try_depth=depth,
-                        )
-                residual_roots = residual
-                if residual_roots:
-                    residual_block = self._create_block(
-                        block_type="except_group_residual",
-                        label="except* residual",
-                        lineno=stmt.lineno,
-                    )
-                    self._route_abrupt_transfer(
-                        transfer_source,
-                        "except_group_residual",
-                        residual_block.block_id,
-                        "except_group_residual (residual)",
-                        target_try_depth=depth,
-                    )
-                    transfer_source = residual_block
-                    created_star_residual = True
-                    continue
-                if matched_any or not residual_roots:
-                    return curr
-                continue
-
-            if residual_roots is None:
-                handler_ancestors = None
-            else:
-                handler_ancestors = residual_roots
-
-            for handler, target in context.handlers:
-                if handler_ancestors is None:
-                    match = None
-                else:
-                    match = self._residual_handler_matches(handler, handler_ancestors)
-                if match is False:
-                    continue
-                if match is None:
-                    uncertain = True
-                    self._add_limitation("Explicit exception type or handler order could not be resolved statically")
-                self._route_abrupt_transfer(
-                    transfer_source, "except_dispatch", target,
-                    "except_dispatch (candidate)" if uncertain else "except_dispatch (matched)",
-                    target_try_depth=depth,
-                )
-                if match is True:
-                    return curr
-
-        label = "raise (residual unhandled)" if created_star_residual else ("raise (unhandled)" if self.try_stack else "raise")
+        capture = self.star_capture_stack[-1] if self.star_capture_stack else None
+        boundary_depth = capture.boundary_try_depth if capture is not None else 0
+        status, transfer_source = self._dispatch_exception(
+            curr,
+            residual_roots,
+            uncertain,
+            len(self.try_stack),
+            boundary_depth,
+        )
+        if status in ("handled", "deferred"):
+            return curr
+        if capture is not None:
+            self._route_to_capture_outcome(
+                capture,
+                transfer_source,
+                residual_roots,
+                uncertain,
+                stmt.lineno,
+            )
+            return curr
+        label = "raise (unhandled)" if self.try_stack else "raise"
         self._route_abrupt_transfer(transfer_source, "raise", self.exit_id, label)
         return curr
 
@@ -2034,12 +2138,18 @@ class CFGBuilder:
             if implicit_candidate and not is_star:
                 self._add_edge(try_start.block_id, h_block.block_id, edge_type="except_dispatch", label="except (implicit candidate)")
 
-        self.try_stack.append(_TryContext(
+        try_context = _TryContext(
             [(handler, block.block_id) for handler, block in zip(stmt.handlers, handler_blocks)],
             is_star=is_star,
-        ))
+        )
+        self.try_stack.append(try_context)
         cleanup_ctx = (
-            _CleanupContext(len(self.loop_stack), len(self.try_stack) - 1, edge_type="finally_cleanup")
+            _CleanupContext(
+                len(self.loop_stack),
+                len(self.try_stack) - 1,
+                edge_type="finally_cleanup",
+                owner_try=try_context,
+            )
             if stmt.finalbody
             else None
         )
@@ -2050,7 +2160,30 @@ class CFGBuilder:
             self._add_limitation(
                 "Implicit exceptions in exception-group try bodies use candidate subgroup matching"
             )
-            for h_block in handler_blocks:
+            active_handlers = list(zip(stmt.handlers, handler_blocks))
+            if self.exception_types is not None:
+                first_invalid = next(
+                    (
+                        index
+                        for index, (handler, _block) in enumerate(active_handlers)
+                        if (
+                            self.exception_types.resolve_except_star_handler_types(
+                                handler, self.exception_scope
+                            )[0]
+                            and self.exception_types.resolve_except_star_handler_types(
+                                handler, self.exception_scope
+                            )[2]
+                        )
+                    ),
+                    None,
+                )
+                if first_invalid is not None:
+                    active_handlers = active_handlers[:first_invalid]
+                    try_context.outcome_uncertain = True
+                    self._add_limitation(
+                        "except* handlers cannot catch exception-group classes; invalid handler types raise TypeError"
+                    )
+            for _h, h_block in active_handlers:
                 self._add_edge(
                     try_start.block_id,
                     h_block.block_id,
@@ -2068,7 +2201,8 @@ class CFGBuilder:
                 edge_type="except_group_residual",
                 label="except_group_residual (implicit candidate)",
             )
-            self._route_candidate_residual(residual_block, len(self.try_stack) - 1)
+            try_context.outcome_blocks.append(residual_block.block_id)
+            try_context.outcome_uncertain = True
 
         try_final = self._build_statements(stmt.body, current_block=try_start)
         self.try_stack.pop()
@@ -2085,9 +2219,55 @@ class CFGBuilder:
 
         handler_target = continuation_block if is_star else finally_block
         for h, h_block in zip(stmt.handlers, handler_blocks):
+            capture = (
+                _StarHandlerCapture(try_context, len(self.try_stack), h.lineno)
+                if is_star
+                else None
+            )
+            if capture is not None:
+                self.star_capture_stack.append(capture)
             h_final = self._build_statements(h.body, current_block=h_block)
+            if capture is not None:
+                self.star_capture_stack.pop()
             if h_final and not h_final.is_unreachable and h_final.terminator_type == "fallthrough":
                 self._add_edge(h_final.block_id, handler_target.block_id, edge_type="fallthrough")
+
+        if is_star and (try_context.outcome_blocks or try_context.outcome_uncertain):
+            outer_capture = self.star_capture_stack[-1] if self.star_capture_stack else None
+            outer_boundary = outer_capture.boundary_try_depth if outer_capture is not None else 0
+            outcome_roots = list(try_context.outcome_roots) if try_context.outcome_roots else None
+            outcome_uncertain = try_context.outcome_uncertain
+            for outcome_id in list(try_context.outcome_blocks):
+                outcome_block = self.cfg.nodes[outcome_id]
+                status, transfer_source = self._dispatch_exception(
+                    outcome_block,
+                    outcome_roots,
+                    outcome_uncertain,
+                    len(self.try_stack),
+                    outer_boundary,
+                )
+                if status != "unhandled":
+                    continue
+                if outer_capture is not None:
+                    self._route_to_capture_outcome(
+                        outer_capture,
+                        transfer_source,
+                        outcome_roots,
+                        outcome_uncertain,
+                        stmt.lineno,
+                    )
+                else:
+                    label = (
+                        "raise (residual candidate)"
+                        if outcome_uncertain
+                        else "raise (residual unhandled)"
+                    )
+                    self._route_abrupt_transfer(
+                        transfer_source,
+                        "raise",
+                        self.exit_id,
+                        label,
+                    )
 
         if is_star:
             self._add_edge(continuation_block.block_id, finally_block.block_id, edge_type="fallthrough")

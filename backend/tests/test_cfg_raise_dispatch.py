@@ -405,7 +405,23 @@ def test_nested_exception_groups_and_outer_except_star():
     assert_partial_invariants(cfg)
 
 
-def test_nested_group_wrapper_handler_matches_whole_subgroup():
+def test_nested_group_leaf_handler_matches_whole_subgroup():
+    cfg = build("""
+        def subject():
+            try:
+                raise ExceptionGroup("outer", [ExceptionGroup("inner", [ValueError()])])
+            except* ValueError:
+                pass
+    """)
+    assert targets(cfg, raises(cfg)[0]) == [
+        ("except_group_match", "except* ValueError")
+    ]
+    assert reachable_handlers(cfg) == ["except* ValueError"]
+    assert not group_residual_blocks(cfg)
+    assert_partial_invariants(cfg)
+
+
+def test_invalid_except_star_group_wrapper_handler_is_not_matched():
     cfg = build("""
         def subject():
             try:
@@ -415,11 +431,34 @@ def test_nested_group_wrapper_handler_matches_whole_subgroup():
             except* ValueError:
                 pass
     """)
+    assert reachable_handlers(cfg) == []
     assert targets(cfg, raises(cfg)[0]) == [
-        ("except_group_match", "except* BaseExceptionGroup")
+        ("except_group_residual", "except* residual (candidate)")
     ]
-    assert reachable_handlers(cfg) == ["except* BaseExceptionGroup"]
-    assert not group_residual_blocks(cfg)
+    invalid = next(
+        block for block in cfg.nodes.values() if block.label == "except* BaseExceptionGroup"
+    )
+    assert invalid.is_unreachable
+    assert any("invalid handler types" in reason for reason in cfg.limitations)
+    assert_partial_invariants(cfg)
+
+
+def test_valid_except_star_before_invalid_group_wrapper_stays_reachable():
+    cfg = build("""
+        def subject():
+            try:
+                raise ExceptionGroup("g", [ValueError()])
+            except* ValueError:
+                pass
+            except* BaseExceptionGroup:
+                pass
+    """)
+    assert reachable_handlers(cfg) == ["except* ValueError"]
+    invalid = next(
+        block for block in cfg.nodes.values() if block.label == "except* BaseExceptionGroup"
+    )
+    assert invalid.is_unreachable
+    assert any("invalid handler types" in reason for reason in cfg.limitations)
     assert_partial_invariants(cfg)
 
 
@@ -512,6 +551,55 @@ def test_residual_group_propagates_through_finally_cleanup():
     [(kind, cleanup)] = outgoing(cfg, residual)
     assert kind == "finally_cleanup"
     assert targets(cfg, cleanup) == [("raise", "EXIT")]
+    assert_partial_invariants(cfg)
+
+
+def test_except_star_handler_raise_is_retained_and_later_sibling_runs():
+    cfg = build("""
+        def subject():
+            try:
+                raise ExceptionGroup("g", [ValueError(), TypeError()])
+            except* ValueError:
+                raise RuntimeError("boom")
+            except* TypeError:
+                pass
+    """)
+    assert reachable_handlers(cfg) == ["except* ValueError", "except* TypeError"]
+    [outcome] = group_residual_blocks(cfg)
+    assert outcome.label == "except* handler outcome"
+    assert not outcome.is_unreachable
+    handler_raise = next(
+        block for block in raises(cfg) if block.label == "except* ValueError"
+    )
+    assert targets(cfg, handler_raise) == [
+        ("except_group_residual", "except* handler outcome")
+    ]
+    assert targets(cfg, outcome) == [("raise", "EXIT")]
+    continuation = continuation_blocks(cfg)[0]
+    assert not continuation.is_unreachable
+    assert_partial_invariants(cfg)
+
+
+def test_except_star_handler_raise_and_residual_reach_outer_handler():
+    cfg = build("""
+        def subject():
+            try:
+                try:
+                    raise ExceptionGroup("g", [ValueError(), KeyError()])
+                except* ValueError:
+                    raise RuntimeError("boom")
+                except* TypeError:
+                    pass
+            except Exception:
+                pass
+    """)
+    assert sorted(reachable_handlers(cfg)) == ["except Exception", "except* ValueError"]
+    [outcome] = group_residual_blocks(cfg)
+    assert not outcome.is_unreachable
+    assert ("except_dispatch", cfg.nodes[next(
+        block.block_id for block in cfg.nodes.values() if block.label == "except Exception"
+    )]) in outgoing(cfg, outcome)
+    assert any("combine in an ExceptionGroup" in reason for reason in cfg.limitations)
     assert_partial_invariants(cfg)
 
 

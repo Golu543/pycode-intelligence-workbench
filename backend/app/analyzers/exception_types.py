@@ -187,6 +187,22 @@ class ExceptionTypes:
             return False, None
         return True, [candidate[0][0] for candidate in candidates]
 
+    def resolve_except_star_handler_types(self, handler, scope) -> Tuple[bool, Optional[list], bool]:
+        """Resolve an ``except*`` handler type list and detect invalid group wrappers.
+
+        Returns ``(resolved, identities, invalid_group_wrapper)``. Python raises
+        ``TypeError`` when an ``except*`` clause catches an exception-group class,
+        so such a clause can never be a successful subgroup match.
+        """
+        if handler.type is None:
+            return True, None, False
+        expressions = handler.type.elts if isinstance(handler.type, ast.Tuple) else [handler.type]
+        candidates = [self.resolve(expression, scope, handler.lineno) for expression in expressions]
+        if any(candidate is None for candidate in candidates):
+            return False, None, False
+        invalid = any(self._is_group_ancestry(candidate[0]) for candidate in candidates)
+        return True, [candidate[0][0] for candidate in candidates], invalid
+
     def resolve_composition(self, expression, scope, lineno) -> Optional[ExceptionComposition]:
         """Resolve a raised expression into a static composition tree.
 
