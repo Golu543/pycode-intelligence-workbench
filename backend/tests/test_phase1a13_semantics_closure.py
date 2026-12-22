@@ -2645,8 +2645,10 @@ def test_143_constant_bounded_slicing_is_linear(analyzer: ComplexityAnalyzer):
     """Test 143: Issue #36, review round 2 - A slice bounded by a constant
     allocates a fixed number of elements per iteration: [row[:10] for row in
     rows], [row[2:5] for row in rows] and [row[-3:] for row in rows] are O(n)
-    space and O(n) time, not matrices. Each outer comprehension is recorded
-    as a 1-D list comprehension.
+    space, not matrices. Each outer comprehension is recorded as a 1-D
+    list comprehension. ``row`` is a comprehension target with no
+    established built-in type, so each slice cost is unresolved
+    (issue #181): O(n) is the known bound and the scopes are PARTIAL.
     """
     code = """
 def get_prefixes(rows):
@@ -2663,11 +2665,14 @@ def get_tails(rows):
     tree = ast.parse(code)
     res = analyzer.analyze(tree)
     fa = {f["name"]: f for f in res.function_analyses}
-    assert fa["get_prefixes"]["space_complexity"] == "O(n)"
-    assert fa["get_windows"]["space_complexity"] == "O(n)"
-    assert fa["get_tails"]["space_complexity"] == "O(n)"
+    for name in ("get_prefixes", "get_windows", "get_tails"):
+        assert fa[name]["space_complexity"] == "O(n)", name
+        assert fa[name]["known_time_complexity"] == "O(n)", name
+        assert fa[name]["time_complexity"].startswith("Unknown"), name
+        assert fa[name]["analysis_status"] == "PARTIAL", name
     assert res.space_complexity == "O(n)"
-    assert res.time_complexity == "O(n)"
+    assert res.known_time_complexity == "O(n)"
+    assert res.time_complexity.startswith("Unknown")
     assert _allocation_kinds(code, "get_prefixes") == [("1D List Comprehension", "O(n)")]
     assert _allocation_kinds(code, "get_windows") == [("1D List Comprehension", "O(n)")]
     assert _allocation_kinds(code, "get_tails") == [("1D List Comprehension", "O(n)")]
@@ -2677,8 +2682,10 @@ def test_144_input_dependent_slicing_is_quadratic(analyzer: ComplexityAnalyzer):
     """Test 144: Issue #36, review round 2 - A slice whose size grows with the
     input allocates a variable-sized collection per iteration: [row[:n] for
     row in rows], [row[:] for row in rows] and [row[::2] for row in rows] are
-    O(n²) space and O(n²) time, and each outer comprehension is recorded as
-    a matrix allocation.
+    O(n²) space, and each outer comprehension is recorded as a matrix
+    allocation. ``row`` has no established built-in type, so each slice
+    cost is unresolved (issue #181): O(n²) is the known bound and the
+    scopes are PARTIAL.
     """
     code = """
 def get_variable_prefixes(rows, n):
@@ -2695,11 +2702,14 @@ def get_strided_copies(rows):
     tree = ast.parse(code)
     res = analyzer.analyze(tree)
     fa = {f["name"]: f for f in res.function_analyses}
-    assert fa["get_variable_prefixes"]["space_complexity"] == "O(n²)"
-    assert fa["get_full_copies"]["space_complexity"] == "O(n²)"
-    assert fa["get_strided_copies"]["space_complexity"] == "O(n²)"
+    for name in ("get_variable_prefixes", "get_full_copies", "get_strided_copies"):
+        assert fa[name]["space_complexity"] == "O(n²)", name
+        assert fa[name]["known_time_complexity"] == "O(n²)", name
+        assert fa[name]["time_complexity"].startswith("Unknown"), name
+        assert fa[name]["analysis_status"] == "PARTIAL", name
     assert res.space_complexity == "O(n²)"
-    assert res.time_complexity == "O(n²)"
+    assert res.known_time_complexity == "O(n²)"
+    assert res.time_complexity.startswith("Unknown")
     assert _allocation_kinds(code, "get_variable_prefixes") == [("2D Matrix / Grid", "O(n²)")]
     assert _allocation_kinds(code, "get_full_copies") == [("2D Matrix / Grid", "O(n²)")]
     assert _allocation_kinds(code, "get_strided_copies") == [("2D Matrix / Grid", "O(n²)")]
@@ -2779,24 +2789,22 @@ def get_chained_variable_prefixes(rows, n):
         "get_variable_step_prefixes",
         "get_chained_variable_prefixes",
     )
+    # ``row`` is a comprehension target with no established built-in type,
+    # so every slice here is unresolved (issue #181) and
+    # get_call_bound_prefixes additionally bounds its slice with len(x) on
+    # an unannotated parameter (issue #125). The allocation classification
+    # and the known bounds are unchanged; the totals are PARTIAL.
     for name in constant:
         assert fa[name]["space_complexity"] == "O(n)", name
-        assert fa[name]["time_complexity"] == "O(n)", name
+        assert fa[name]["known_time_complexity"] == "O(n)", name
+        assert fa[name]["time_complexity"].startswith("Unknown"), name
+        assert fa[name]["analysis_status"] == "PARTIAL", name
         assert _allocation_kinds(code, name) == [("1D List Comprehension", "O(n)")], name
-    # get_call_bound_prefixes bounds its slice with len(x) on an unannotated
-    # parameter, which is an unproven receiver (issue #125), so its total is
-    # unresolved while its quadratic bound is unchanged. Every other scope
-    # stays fully resolved.
-    unresolved_receiver = ("get_call_bound_prefixes",)
     for name in dynamic:
         assert fa[name]["space_complexity"] == "O(n²)", name
         assert fa[name]["known_time_complexity"] == "O(n²)", name
-        if name in unresolved_receiver:
-            assert fa[name]["time_complexity"].startswith("Unknown"), name
-            assert fa[name]["analysis_status"] == "PARTIAL", name
-        else:
-            assert fa[name]["time_complexity"] == "O(n²)", name
-            assert fa[name]["analysis_status"] == "COMPLETE", name
+        assert fa[name]["time_complexity"].startswith("Unknown"), name
+        assert fa[name]["analysis_status"] == "PARTIAL", name
         assert _allocation_kinds(code, name) == [("2D Matrix / Grid", "O(n²)")], name
 
 
@@ -3210,12 +3218,19 @@ def fixed_gen_ctor(n):
         "fixed_range",
         "fixed_literal_set",
         "fixed_empty",
-        "fixed_slice_ctor",
         "fixed_gen_ctor",
     ):
         assert fa[name]["space_complexity"] == "O(n)", name
         assert fa[name]["time_complexity"] == "O(n)", name
         assert _allocation_kinds(code, name) == [("1D List Comprehension", "O(n)")], name
+    # fixed_slice_ctor slices ``row``, a comprehension target with no
+    # established built-in type, so its slice cost is unresolved
+    # (issue #181) while the allocation classification is unchanged.
+    assert fa["fixed_slice_ctor"]["space_complexity"] == "O(n)"
+    assert fa["fixed_slice_ctor"]["known_time_complexity"] == "O(n)"
+    assert fa["fixed_slice_ctor"]["time_complexity"].startswith("Unknown")
+    assert fa["fixed_slice_ctor"]["analysis_status"] == "PARTIAL"
+    assert _allocation_kinds(code, "fixed_slice_ctor") == [("1D List Comprehension", "O(n)")]
 
     standalone = analyzer.analyze(ast.parse("def make_fixed():\n    return list(range(10))\n"))
     assert standalone.space_complexity == "O(1)"
@@ -3297,14 +3312,26 @@ def slice_dynamic_prefix(rows, n):
     res = analyzer.analyze(tree)
     fa = {f["name"]: f for f in res.function_analyses}
 
-    for name in ("slice_const_list", "slice_const_str", "slice_const_range"):
+    for name in ("slice_const_list", "slice_const_str"):
         assert fa[name]["space_complexity"] == "O(n)", name
         assert fa[name]["time_complexity"] == "O(n)", name
         assert _allocation_kinds(code, name) == [("1D List Comprehension", "O(n)")], name
 
+    # A ``range`` receiver is not one of the established built-in slice
+    # receiver types (list/str/tuple/bytes, issue #181), and ``row`` has
+    # no established type at all, so those slice costs are unresolved
+    # while the allocation classification and known bounds are unchanged.
+    assert fa["slice_const_range"]["space_complexity"] == "O(n)"
+    assert fa["slice_const_range"]["known_time_complexity"] == "O(n)"
+    assert fa["slice_const_range"]["time_complexity"].startswith("Unknown")
+    assert fa["slice_const_range"]["analysis_status"] == "PARTIAL"
+    assert _allocation_kinds(code, "slice_const_range") == [("1D List Comprehension", "O(n)")]
+
     for name in ("slice_dynamic_full", "slice_dynamic_prefix"):
         assert fa[name]["space_complexity"] == "O(n²)", name
-        assert fa[name]["time_complexity"] == "O(n²)", name
+        assert fa[name]["known_time_complexity"] == "O(n²)", name
+        assert fa[name]["time_complexity"].startswith("Unknown"), name
+        assert fa[name]["analysis_status"] == "PARTIAL", name
         assert _allocation_kinds(code, name) == [("2D Matrix / Grid", "O(n²)")], name
 
     single_const = analyzer.analyze(ast.parse("def f(n):\n    return [list([1, 2, 3][:]) for _ in range(n)]\n"))

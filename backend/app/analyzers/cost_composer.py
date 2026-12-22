@@ -103,6 +103,16 @@ SIZED_BUILTIN_TYPES: Set[str] = {
     "list", "tuple", "dict", "set", "frozenset", "str", "bytes", "bytearray",
 }
 
+# Built-in base classes whose ``__new__`` provably returns an instance of
+# the subclass being constructed, so inheriting from one does not by
+# itself leave the allocator unestablished. Any other base that cannot be
+# resolved to a class in the analysed source (an imported/external base,
+# ``module.Base``, a subscripted generic) may carry a ``__new__`` this
+# analysis cannot see, so construction through it is unknown.
+_IDENTITY_ALLOCATOR_BUILTIN_BASES: Set[str] = SIZED_BUILTIN_TYPES | {
+    "object", "int", "float", "complex",
+}
+
 # How many ``a = b`` aliases and base-class links the receiver resolution
 # follows before reporting the receiver as unproven. Bounds the work spent per
 # ``len()`` call site and guarantees termination on cyclic source.
@@ -533,6 +543,7 @@ class CostComposer:
         # Costs of __len__ methods composed outside the call-graph order, plus
         # the guard that keeps that composition from re-entering itself.
         self._length_method_costs: Dict[str, Optional[FunctionCost]] = {}
+        self._getitem_mutation_cache: Optional[bool] = None
         self._length_cost_pending: Set[str] = set()
 
     def compose_all(self):
@@ -726,6 +737,40 @@ class CostComposer:
                              if site.caller_id == func_id and site.container_receiver is not None},
         )
         self.operation_reports[func_id] = op_report
+
+        # Slices without an established built-in receiver (issue #181) are
+        # not charged the built-in O(k) copy model and do not raise the
+        # loop composition. When the receiver class and its ``__getitem__``
+        # are statically resolved, that method's composed cost is charged
+        # instead (scaled by enclosing loops). Otherwise each slice is
+        # reported through the unresolved-cost convention, so the proven
+        # contribution stays in ``known_time_complexity`` and the scope is
+        # PARTIAL.
+        slice_class = ComplexityClass.constant()
+        slice_reasons: List[str] = []
+        for unresolved_slice in op_report.unresolved_slices:
+            scaled_cost, reason = self._custom_slice_cost(
+                func_info, unresolved_slice, loops
+            )
+            if scaled_cost is not None:
+                slice_class = ComplexityClass.dominant_of(slice_class, scaled_cost)
+                slice_reasons.append(reason)
+                cost.detected_patterns.append(
+                    f"Custom slice __getitem__ ({scaled_cost.big_o})"
+                )
+                continue
+            cost.unresolved_costs.append({
+                "operation": "slice",
+                "line": unresolved_slice["line"],
+                "context": "loop" if unresolved_slice["in_loop"] else "sequential",
+                "loop_depth": 1 if unresolved_slice["in_loop"] else 0,
+                "reason": reason,
+            })
+            cost.limitations.append(reason)
+            cost.confidence = "LOW"
+            cost.cost_model_complete = False
+            cost.analysis_complete = False
+            cost.analysis_status = "PARTIAL"
 
         # Lambdas whose body does real work but is not invoked in a recognised
         # way: their cost is unknown, so report it instead of assuming it.
@@ -950,8 +995,8 @@ class CostComposer:
                 )
 
         # 6. Synthesize combined Time Complexity
-        known_time_class = ComplexityClass.dominant_of(loop_class, sequential_call_class, builtin_class)
-        reasoning_parts: List[str] = list(loop_reasons)
+        known_time_class = ComplexityClass.dominant_of(loop_class, sequential_call_class, builtin_class, slice_class)
+        reasoning_parts: List[str] = list(loop_reasons) + slice_reasons
 
         # If recurrence exists, compose with iterative costs
         if recurrence_rel is not None:
@@ -983,7 +1028,7 @@ class CostComposer:
             )
 
         # Collect all non-unknown, non-unsupported classes to establish the known computational contribution
-        known_classes = [c for c in (loop_class, sequential_call_class, builtin_class) if c.category not in ("unknown", "unsupported")]
+        known_classes = [c for c in (loop_class, sequential_call_class, builtin_class, slice_class) if c.category not in ("unknown", "unsupported")]
         for site in self.call_graph.call_sites:
             if site.caller_id == func_id:
                 c_cost, is_complete, explanation = self._resolve_call_site_cost(site)
@@ -3179,7 +3224,9 @@ class CostComposer:
         ``__new__`` can make an arbitrary object. Only the identity-preserving
         shape is accepted: every ``return`` hands back ``super().__new__(cls)``
         or ``object.__new__(cls)``. ``__new__`` inherited from a source base
-        class counts as well. Returns ``None`` when the constructor provably
+        class counts as well, and a base that cannot be resolved to a
+        source class (or an identity-allocating built-in) leaves the
+        allocator unknown rather than established. Returns ``None`` when the constructor provably
         produces an instance of the class.
         """
         if depth >= _MAX_RECEIVER_DEPTH:
@@ -3216,10 +3263,31 @@ class CostComposer:
 
         for base in class_def.bases:
             if not isinstance(base, ast.Name):
-                continue
+                # ``module.Base`` / ``Generic[T]`` / any computed base: its
+                # allocator is not in this source, so an inherited
+                # ``__new__`` could return an object of another type.
+                return (
+                    f"class '{class_def.name}' inherits from a base that does not "
+                    "resolve to a class in this source, so an inherited __new__ "
+                    "may decide what instantiating the class returns and the "
+                    "object's type is not established"
+                )
             base_class, _ = self._unique_source_class(base.id, class_def)
             if base_class is None:
-                continue
+                if (
+                    base.id in _IDENTITY_ALLOCATOR_BUILTIN_BASES
+                    and base.id not in self.index.name_origins
+                ):
+                    continue
+                # Unresolved non-builtin base (e.g. imported): it may define
+                # or inherit a ``__new__`` that returns another type, so
+                # skipping it would silently establish construction.
+                return (
+                    f"class '{class_def.name}' inherits from '{base.id}', which "
+                    "does not resolve to a class in this source, so an inherited "
+                    "__new__ may decide what instantiating the class returns "
+                    "and the object's type is not established"
+                )
             inherited = self._unestablished_allocator(base_class, depth + 1, visited)
             if inherited is not None:
                 return inherited
@@ -3520,6 +3588,362 @@ class CostComposer:
             except Exception:  # pragma: no cover - defensive for exotic nodes
                 return type(node).__name__
         return type(node).__name__
+
+    def _getitem_mutation_present(self) -> bool:
+        """Whether the source rebinds any ``__getitem__`` attribute.
+
+        ``View.__getitem__ = f``, ``del View.__getitem__`` and the
+        ``setattr``/``delattr`` equivalents change what a slice dispatches
+        to after the class statement. Attribution of such a rebinding to a
+        particular class is the ``__len__`` machinery's job; here any
+        ``__getitem__`` rebinding (or a dynamic ``setattr``/``delattr``
+        whose attribute name is not a constant) conservatively leaves
+        custom slice dispatch unresolved.
+        """
+        cached = getattr(self, "_getitem_mutation_cache", None)
+        if cached is not None:
+            return cached
+        present = False
+        module_node = self.index.module_func.node if self.index.module_func else None
+        if isinstance(module_node, ast.Module):
+            for node in ast.walk(module_node):
+                if (
+                    isinstance(node, ast.Attribute)
+                    and isinstance(node.ctx, (ast.Store, ast.Del))
+                    and node.attr == "__getitem__"
+                ):
+                    present = True
+                    break
+                if (
+                    isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Name)
+                    and node.func.id in ("setattr", "delattr")
+                    and len(node.args) >= 2
+                ):
+                    attr = node.args[1]
+                    if not (
+                        isinstance(attr, ast.Constant)
+                        and isinstance(attr.value, str)
+                        and attr.value != "__getitem__"
+                    ):
+                        present = True
+                        break
+        self._getitem_mutation_cache = present
+        return present
+
+    def _getitem_method_of_class(
+        self, class_def: ast.ClassDef
+    ) -> Tuple[Optional[FunctionInfo], str, bool]:
+        """``class_def``'s own ``__getitem__``, why not when absent, and
+        whether the name is bound at all (mirrors ``_length_method_of_class``).
+
+        A slice dispatches through ``type(obj).__getitem__``, so only a
+        plain ``def`` in the class body counts; a class-body rebinding, a
+        decorator, a conditional definition, or a
+        property/staticmethod/generator shape is left unresolved.
+        """
+        verb = self._class_body_binds(class_def, "__getitem__")
+        if verb is not None:
+            return None, (
+                f"class '{class_def.name}' {verb} __getitem__ outside a plain "
+                "method definition, so the dispatch target is not established"
+            ), True
+        if self._getitem_mutation_present():
+            return None, (
+                "the source rebinds a __getitem__ attribute outside a class "
+                "body, so slice dispatch is not established"
+            ), True
+        methods = [
+            method
+            for method in self.index.name_to_funcs.get("__getitem__", [])
+            if (method.parent_scope_id or "") == f"class:{class_def.name}@{class_def.lineno}"
+            or (
+                (method.parent_scope_id or "").startswith("class:")
+                and (method.parent_scope_id or "").rsplit("@", 1)[-1] == str(class_def.lineno)
+            )
+        ]
+        if not methods:
+            return None, f"class '{class_def.name}' defines no __getitem__ method", False
+        if len(methods) > 1:
+            return None, f"class '{class_def.name}' defines __getitem__ more than once", True
+        method = methods[0]
+        if method.is_conditional:
+            return None, (
+                f"'{class_def.name}.__getitem__' is defined conditionally, so "
+                "whether it is bound depends on control flow"
+            ), True
+        if method.decorators or method.has_unknown_decorator:
+            return None, (
+                f"'{class_def.name}.__getitem__' is wrapped by decorator(s), "
+                "which change what a slice calls"
+            ), True
+        if method.func_type != "method":
+            return None, (
+                f"'{class_def.name}.__getitem__' is a "
+                f"{method.func_type.replace('_', ' ')} rather than an ordinary "
+                "method, so a slice does not call it directly"
+            ), True
+        return method, f"'{class_def.name}.__getitem__'", True
+
+    def _resolve_getitem_method(
+        self,
+        class_def: ast.ClassDef,
+        depth: int = 0,
+        visited: Optional[Set[int]] = None,
+    ) -> Tuple[Optional[FunctionInfo], str, bool]:
+        """``__getitem__`` used for instances of ``class_def`` (mirrors
+        ``_resolve_length_method``): the class's own method wins, otherwise
+        the search continues only through base classes this source defines.
+        """
+        own, own_reason, own_binds = self._getitem_method_of_class(class_def)
+        if own is not None:
+            return own, own_reason, True
+        if own_binds:
+            return None, own_reason, True
+        visited = visited if visited is not None else set()
+        if id(class_def) in visited or depth >= _MAX_RECEIVER_DEPTH:
+            return None, (
+                f"the base class chain of '{class_def.name}' cannot be "
+                "resolved statically"
+            ), True
+        visited.add(id(class_def))
+        if not class_def.bases:
+            return None, own_reason, False
+        inherited: List[FunctionInfo] = []
+        for base in class_def.bases:
+            if not isinstance(base, ast.Name):
+                return None, (
+                    f"a base class of '{class_def.name}' is not a plain name, "
+                    "so its __getitem__ cannot be resolved statically"
+                ), True
+            base_class, base_reason = self._unique_source_class(base.id, class_def)
+            if base_class is None:
+                return None, (
+                    f"an inherited __getitem__ cannot be ruled out for "
+                    f"'{class_def.name}': {base_reason}"
+                ), True
+            found, found_reason, base_binds = self._resolve_getitem_method(
+                base_class, depth + 1, visited
+            )
+            if found is not None:
+                inherited.append(found)
+                continue
+            if base_binds:
+                return None, (
+                    f"base class '{base_class.name}' of '{class_def.name}' "
+                    f"contributes a __getitem__ that cannot be resolved "
+                    f"({found_reason}), so the inherited dispatch target is "
+                    "not established"
+                ), True
+        if len(inherited) == 1:
+            return inherited[0], (
+                f"'{inherited[0].qualified_name}' inherited by '{class_def.name}'"
+            ), True
+        if not inherited:
+            return None, (
+                f"neither class '{class_def.name}' nor its base classes "
+                "define __getitem__"
+            ), False
+        return None, (
+            f"class '{class_def.name}' inherits more than one __getitem__ "
+            "definition, so the dispatch target is ambiguous"
+        ), True
+
+    def _subclass_binds_getitem(self, class_def: ast.ClassDef) -> bool:
+        """Whether a source subclass of ``class_def`` binds ``__getitem__``
+        (mirrors ``_subclass_binds_length``): an annotation-based receiver
+        may hold such a subclass instance, making dispatch ambiguous."""
+        for other in sorted(self._class_definitions().values(), key=lambda c: c.lineno):
+            if other is class_def:
+                continue
+            method, _, binds = self._getitem_method_of_class(other)
+            if method is None and not binds:
+                continue
+            if self._derives_from(other, class_def):
+                return True
+        return False
+
+    def _custom_slice_cost(
+        self,
+        func_info: FunctionInfo,
+        entry: Dict[str, Any],
+        loops: List[LoopInfo],
+    ) -> Tuple[Optional[ComplexityClass], str]:
+        """Composed cost of a slice on a statically resolved custom receiver.
+
+        Returns ``(scaled_cost, reason)`` when the receiver class and its
+        ``__getitem__`` are provable and the method's own composed cost is
+        complete, and ``(None, reason)`` otherwise, leaving the slice to
+        the unresolved-cost convention. The method cost is scaled by the
+        enclosing loop/comprehension factors, so a known O(1)
+        ``__getitem__`` inside ``for _ in range(n)`` composes to O(n) --
+        not the built-in slice O(n²) pattern -- and a known O(n)
+        ``__getitem__`` there composes to O(n²).
+        """
+        receiver_class = entry.get("receiver_class")
+        lineno = entry.get("line", 0)
+        if not receiver_class:
+            return None, entry.get("reason", "")
+        # Locate the slice node for lexical visibility and loop scaling.
+        slice_node: Optional[ast.AST] = None
+        parents: Dict[int, ast.AST] = {}
+        for node in ast.walk(func_info.node):
+            for child in ast.iter_child_nodes(node):
+                parents[id(child)] = node
+            if (
+                isinstance(node, ast.Subscript)
+                and isinstance(node.slice, ast.Slice)
+                and node.lineno == lineno
+                and node.col_offset == entry.get("col_offset", node.col_offset)
+            ):
+                slice_node = node
+        if slice_node is None:
+            return None, entry.get("reason", "")
+        ancestors: List[ast.AST] = []
+        cursor: Optional[ast.AST] = parents.get(id(slice_node))
+        while cursor is not None and cursor is not func_info.node:
+            ancestors.append(cursor)
+            cursor = parents.get(id(cursor))
+        if any(isinstance(a, ast.Lambda) for a in ancestors):
+            return None, (
+                f"slice on line {lineno} sits inside a lambda, so how often "
+                "its custom __getitem__ runs is not established here"
+            )
+        class_def, class_reason = self._unique_source_class(receiver_class, slice_node)
+        if class_def is None:
+            return None, (
+                f"slice on line {lineno} has a custom receiver, but "
+                f"{class_reason}, so its __getitem__ cost is unresolved "
+                "instead of the built-in O(k) slice model"
+            )
+        if not entry.get("receiver_exact") and self._subclass_binds_getitem(class_def):
+            return None, (
+                f"slice on line {lineno} receiver is annotated "
+                f"'{receiver_class}', but a subclass in this source binds its "
+                "own __getitem__, so the dispatch target is ambiguous"
+            )
+        if entry.get("receiver_exact"):
+            # A direct constructor call is exact evidence only when
+            # instantiating the class provably produces an instance of
+            # it: a custom __new__ (own or inherited, including on a
+            # list/str subclass) can return an object of another type,
+            # whose __getitem__ is not the resolved method.
+            allocator = self._unestablished_allocator(class_def)
+            if allocator is not None:
+                return None, (
+                    f"slice on line {lineno} has a constructed receiver, but "
+                    f"{allocator}, so its __getitem__ cost is unresolved "
+                    "instead of the built-in O(k) slice model"
+                )
+        method, method_basis, _ = self._resolve_getitem_method(class_def)
+        if method is None:
+            return None, (
+                f"slice on line {lineno} dispatches to class "
+                f"'{class_def.name}', but {method_basis}, so its cost is "
+                "unresolved instead of the built-in O(k) slice model"
+            )
+        # _length_method_cost is the shared on-demand composition for a
+        # special method that is not a call-graph edge.
+        method_cost = self._length_method_cost(method)
+        if method_cost is None:
+            return None, (
+                f"slice on line {lineno} dispatches to {method_basis}, whose "
+                "own cost depends on work that is not composed yet, so the "
+                "slice is left unresolved"
+            )
+        if (
+            not method_cost.cost_model_complete
+            or method_cost.time_complexity.category in ("unknown", "unsupported")
+        ):
+            return None, (
+                f"slice on line {lineno} dispatches to {method_basis}, whose "
+                f"own composed cost is {method_cost.time_complexity.big_o} "
+                f"with a known contribution of "
+                f"{method_cost.known_time_complexity}; the total slice cost "
+                "is therefore unresolved"
+            )
+        if method_cost.space_complexity.big_o != "O(1)":
+            return None, (
+                f"slice on line {lineno} dispatches to {method_basis} with "
+                f"{method_cost.space_complexity.big_o} space, which slice "
+                "composition does not charge to the caller, so the slice is "
+                "left unresolved"
+            )
+
+        def constant_iter(node: ast.AST) -> bool:
+            if isinstance(node, (ast.List, ast.Tuple, ast.Set, ast.Dict)):
+                return True
+            if isinstance(node, ast.Constant) and isinstance(node.value, (str, bytes)):
+                return True
+            return (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == "range"
+                and "range" not in self.index.name_origins
+                and not node.keywords
+                and bool(node.args)
+                and all(
+                    isinstance(arg, ast.Constant) and isinstance(arg.value, int)
+                    for arg in node.args
+                )
+            )
+
+        factor = ComplexityClass.constant()
+        node_on_path: ast.AST = slice_node
+        for ancestor in ancestors:
+            if isinstance(ancestor, (ast.For, ast.AsyncFor)):
+                if isinstance(node_on_path, ast.stmt) or node_on_path in ancestor.body or node_on_path in ancestor.orelse:
+                    if not constant_iter(ancestor.iter):
+                        factor = ComplexityClass.multiply(factor, ComplexityClass.linear())
+            elif isinstance(ancestor, ast.While):
+                loop_info = next(
+                    (loop for loop in loops if loop.lineno == ancestor.lineno), None
+                )
+                loop_class = (
+                    ComplexityClass.from_big_o(loop_info.complexity_class)
+                    if loop_info is not None
+                    else ComplexityClass.linear()
+                )
+                if loop_class.category in ("unknown", "unsupported"):
+                    if method_cost.time_complexity.category != "constant":
+                        return None, (
+                            f"slice on line {lineno} dispatches to "
+                            f"{method_basis} inside a loop whose iteration "
+                            "count is unresolved, so the composed slice cost "
+                            "is unresolved"
+                        )
+                    loop_class = ComplexityClass.constant()
+                factor = ComplexityClass.multiply(factor, loop_class)
+            elif isinstance(
+                ancestor, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
+            ):
+                for index, generator in enumerate(ancestor.generators):
+                    if node_on_path is generator.iter:
+                        generators = ancestor.generators[:index]
+                        break
+                    if node_on_path in generator.ifs:
+                        generators = ancestor.generators[: index + 1]
+                        break
+                else:
+                    generators = ancestor.generators
+                for generator in generators:
+                    if not constant_iter(generator.iter):
+                        factor = ComplexityClass.multiply(
+                            factor, ComplexityClass.linear()
+                        )
+            node_on_path = ancestor
+        scaled = ComplexityClass.multiply(factor, method_cost.time_complexity)
+        basis = (
+            "constructed receiver"
+            if entry.get("receiver_exact")
+            else f"receiver annotated '{receiver_class}'"
+        )
+        return scaled, (
+            f"slice on line {lineno} dispatches to {method_basis} "
+            f"({basis}); its composed cost "
+            f"{method_cost.time_complexity.big_o} is charged to the caller "
+            f"as {scaled.big_o} without executing the method"
+        )
 
     def _resolve_len_cost(self, site: CallSite) -> Tuple[ComplexityClass, bool, str]:
         """Cost of a built-in ``len()`` call, derived from the receiver's type.

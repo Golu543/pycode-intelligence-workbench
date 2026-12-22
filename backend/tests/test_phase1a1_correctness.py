@@ -873,9 +873,13 @@ def slice_all(arr):
         sub = arr[:i]
 """
     res = parse_and_analyze(code)
-    # See test_g2: the quadratic slicing cost stays the known bound (#125).
-    assert res.known_time_complexity == "O(n²)"
+    # ``arr`` is an unannotated parameter, so the slice receiver is not an
+    # established built-in and no quadratic slicing cost is composed
+    # (issue #181). Only the proven loop work stays in the known bound;
+    # the total is unresolved (see also test_g2 / issue #125 for len()).
+    assert res.known_time_complexity == "O(n)"
     assert res.time_complexity.startswith("Unknown")
+    assert any(u["operation"] == "slice" for u in res.unresolved_costs)
 
 
 def test_g8_dictionary_lookup():
