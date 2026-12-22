@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 
 from app.core.auth import get_current_user
 from app.db.database import get_db
-from app.models.models import AnalysisResult, CodeSubmission, User
+from app.models.models import AnalysisResult, CodeSubmission, Project, User
 from app.schemas.provenance import parse_stored_provenance
 from app.schemas.project import (
     HistoryItemResponse,
@@ -179,9 +179,20 @@ def get_history(
         else:
             query = query.filter(status_expression == normalized_status)
 
-    if project_id:
+    if project_id is not None:
+        normalized_project_id = project_id.strip()
+        project = (
+            db.query(Project)
+            .filter(
+                Project.id == normalized_project_id,
+                Project.user_id == current_user.id,
+            )
+            .first()
+        )
+        if project is None:
+            raise HTTPException(status_code=404, detail="Project not found.")
         query = query.filter(
-            CodeSubmission.project_id == project_id.strip()
+            CodeSubmission.project_id == normalized_project_id
         )
 
     # Keyset pagination uses both timestamp and unique record ID.

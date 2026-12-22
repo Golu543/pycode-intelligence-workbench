@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+﻿from datetime import datetime, timezone
 
 import pytest
 from fastapi.testclient import TestClient
@@ -100,7 +100,7 @@ def test_history_combines_project_date_complexity_confidence_and_status(
     db_session,
     dev_user_id,
 ):
-    project = Project(name="Filter test project")
+    project = Project(name="Filter test project", user_id=dev_user_id)
     db_session.add(project)
     db_session.commit()
 
@@ -199,7 +199,7 @@ def test_history_rejects_reversed_date_range(client: TestClient):
     assert response.status_code == 422
 
 
-@pytest.mark.parametrize("cursor", ["not-a-valid-cursor", "☃"])
+@pytest.mark.parametrize("cursor", ["not-a-valid-cursor", "â˜ƒ"])
 def test_history_rejects_invalid_cursor(client: TestClient, cursor: str):
     response = client.get(
         "/api/history",

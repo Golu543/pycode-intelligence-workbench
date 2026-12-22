@@ -70,7 +70,7 @@ TRUSTED_CLASS_DECORATORS = frozenset({
 # Metaclasses whose class creation does not run user code.
 KNOWN_METACLASSES = frozenset({"builtins.type", "abc.ABCMeta"})
 # Built-in names that may be used without an import.
-_BUILTIN_ORIGINS = frozenset({"staticmethod", "classmethod", "property", "type", "list", "len", "sum", "min", "max", "sorted"})
+_BUILTIN_ORIGINS = frozenset({"staticmethod", "classmethod", "property", "type", "list", "dict", "set", "tuple", "len", "sum", "min", "max", "sorted"})
 _SOURCE_BINDING = "<source>"
 
 
@@ -1357,15 +1357,25 @@ class FunctionIndex:
         return class_info.has_unknown_decorator or self._has_custom_metaclass(class_info)
 
     def _resolve_lexically_visible_classes(
-        self, owner_class: ClassInfo, base_name: str, *, check_shadowing: bool = False
+        self,
+        owner_class: Optional[ClassInfo],
+        base_name: str,
+        *,
+        check_shadowing: bool = False,
+        start_scope_id: Optional[str] = None,
     ) -> Tuple[Optional[str], List[ClassInfo]]:
         """Finds classes named ``base_name`` in the nearest enclosing non-class scope.
 
         Returns ``(matched_scope_id, candidates)``. When ``check_shadowing`` is
         True, returns ``(None, [])`` if an enclosing function scope binds
         ``base_name`` as a local variable/parameter.
+
+        The search starts at the scope that encloses ``owner_class`` (a base
+        class list is evaluated there) or, when ``start_scope_id`` is given, at
+        that scope itself - which is how a name written inside a function body
+        is looked up.
         """
-        scope_id = owner_class.parent_scope_id
+        scope_id = start_scope_id if start_scope_id is not None else owner_class.parent_scope_id
         while scope_id is not None:
             if scope_id.startswith("class:"):
                 enclosing_cls = self.classes.get(scope_id)
@@ -1407,6 +1417,23 @@ class FunctionIndex:
 
         return None, []
 
+    def resolve_visible_class(self, scope_id: str, name: str) -> Optional[ClassInfo]:
+        """The one unconditional source class that ``name`` denotes when written in ``scope_id``.
+
+        ``None`` when the name is shadowed by a local, rebound at module level,
+        defined more than once or conditionally, or is not a source class.
+        """
+        _, candidates = self._resolve_lexically_visible_classes(
+            None, name, check_shadowing=True, start_scope_id=scope_id
+        )
+        if len(candidates) != 1 or candidates[0].is_conditional:
+            return None
+        return candidates[0]
+
+    def has_dynamic_class_creation(self, class_info: ClassInfo) -> bool:
+        """True when an unknown decorator or a custom metaclass can change what the class is."""
+        return self._has_dynamic_class_modifiers(class_info)
+
     def _resolve_single_local_base(
         self, owner_class: ClassInfo, *, allow_dynamic_modifiers: bool = False
     ) -> Optional[ClassInfo]:
@@ -1417,8 +1444,19 @@ class FunctionIndex:
             return None
         if len(owner_class.node.bases) != 1:
             return None
+        return self.resolve_base_class(
+            owner_class, owner_class.node.bases[0], allow_dynamic_modifiers=allow_dynamic_modifiers
+        )
 
-        base_expr = owner_class.node.bases[0]
+    def resolve_base_class(
+        self, owner_class: ClassInfo, base_expr: ast.AST, *, allow_dynamic_modifiers: bool = False
+    ) -> Optional[ClassInfo]:
+        """Resolves one base-class expression of ``owner_class`` to a unique, earlier source class.
+
+        Only a plain name that lexically denotes exactly one unconditional class
+        defined before ``owner_class`` is resolved; anything else (an imported,
+        attribute, computed, shadowed or redefined base) yields ``None``.
+        """
         if not isinstance(base_expr, ast.Name):
             return None
 

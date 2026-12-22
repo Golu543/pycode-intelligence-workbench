@@ -420,3 +420,92 @@ def test_legacy_records_survive_owner_operations(client: TestClient, user_a_head
         assert session.query(CodeSubmission).filter_by(id=legacy_id).count() == 1
     finally:
         session.close()
+
+# ---------------------------------------------------------------------------
+# Project lifecycle and ownership (issue #194)
+# ---------------------------------------------------------------------------
+
+def test_project_crud_is_owner_scoped(client, user_a_headers, user_b_headers):
+    created = client.post(
+        "/api/projects/",
+        json={"name": "Project A", "description": "Owned by A"},
+        headers=user_a_headers,
+    )
+    assert created.status_code == 201, created.text
+    project_id = created.json()["id"]
+
+    listed = client.get("/api/projects/", headers=user_a_headers)
+    assert listed.status_code == 200
+    assert any(item["id"] == project_id for item in listed.json())
+
+    foreign_list = client.get("/api/projects/", headers=user_b_headers)
+    assert foreign_list.status_code == 200
+    assert all(item["id"] != project_id for item in foreign_list.json())
+
+    foreign_detail = client.get(
+        f"/api/projects/{project_id}", headers=user_b_headers
+    )
+    assert foreign_detail.status_code == 404
+
+    updated = client.patch(
+        f"/api/projects/{project_id}",
+        json={"name": "Renamed Project"},
+        headers=user_a_headers,
+    )
+    assert updated.status_code == 200
+    assert updated.json()["name"] == "Renamed Project"
+
+
+def test_history_rejects_foreign_or_missing_project(
+    client, user_a_headers, user_b_headers
+):
+    created = client.post(
+        "/api/projects/",
+        json={"name": "Private project"},
+        headers=user_a_headers,
+    )
+    assert created.status_code == 201
+    project_id = created.json()["id"]
+
+    foreign = client.get(
+        f"/api/history?project_id={project_id}", headers=user_b_headers
+    )
+    missing = client.get(
+        "/api/history?project_id=does-not-exist", headers=user_b_headers
+    )
+    assert foreign.status_code == 404
+    assert missing.status_code == 404
+
+
+def test_project_delete_cascades_to_submissions(
+    client, user_a_headers
+):
+    created = client.post(
+        "/api/projects/",
+        json={"name": "Project to delete"},
+        headers=user_a_headers,
+    )
+    assert created.status_code == 201, created.text
+    project_id = created.json()["id"]
+
+    analysis = client.post(
+        "/api/analyze",
+        json={
+            "title": "Project submission",
+            "code": SAMPLE_CODE,
+            "project_id": project_id,
+        },
+        headers=user_a_headers,
+    )
+    assert analysis.status_code == 200, analysis.text
+    submission_id = analysis.json()["submission_id"]
+
+    deleted = client.delete(
+        f"/api/projects/{project_id}", headers=user_a_headers
+    )
+    assert deleted.status_code == 204
+
+    detail = client.get(
+        f"/api/history/{submission_id}", headers=user_a_headers
+    )
+    assert detail.status_code == 404

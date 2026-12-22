@@ -397,8 +397,8 @@ def test_async_for_with_copying_preserves_unknown_and_partial(analyzer: Complexi
     total time is Unknown, known lower bound is O(n), status is PARTIAL.
     """
     code = """
-async def process(stream):
-    async for row in stream:
+async def process(stream, row: list):
+    async for _ in stream:
         copied = row.copy()
 """
     tree = ast.parse(code)

@@ -274,7 +274,7 @@ def solve(n, m):
 def test_13_list_pop_negative_two_is_constant_time(analyzer: ComplexityAnalyzer):
     """Test 13: list.pop(-2) removes from a bounded fixed distance from the end in O(1) time."""
     code = """
-def remove_penultimate(lst):
+def remove_penultimate(lst: list):
     return lst.pop(-2)
 """
     tree = ast.parse(code)
@@ -287,7 +287,7 @@ def remove_penultimate(lst):
 def test_14_list_pop_negative_three_is_constant_time(analyzer: ComplexityAnalyzer):
     """Test 14: list.pop(-3) is bounded constant time O(1)."""
     code = """
-def remove_antepenultimate(lst):
+def remove_antepenultimate(lst: list):
     return lst.pop(-3)
 """
     tree = ast.parse(code)
@@ -300,7 +300,7 @@ def remove_antepenultimate(lst):
 def test_15_list_insert_negative_two_is_constant_time(analyzer: ComplexityAnalyzer):
     """Test 15: list.insert(-2, val) shifts a bounded number of elements near end in O(1) time."""
     code = """
-def insert_near_end(lst, val):
+def insert_near_end(lst: list, val):
     lst.insert(-2, val)
 """
     tree = ast.parse(code)
@@ -313,7 +313,7 @@ def insert_near_end(lst, val):
 def test_16_list_append_amortized_time_vs_cumulative_storage(analyzer: ComplexityAnalyzer):
     """Test 16: Repeated list.append in a loop has amortized O(1) time per operation."""
     code = """
-def append_item(lst, val):
+def append_item(lst: list, val):
     lst.append(val)
 """
     tree = ast.parse(code)

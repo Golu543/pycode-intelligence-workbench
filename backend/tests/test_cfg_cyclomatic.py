@@ -303,3 +303,40 @@ def try_finally_check(x):
         assert summary["complete_function_count"] == 0
         assert summary["average_cyclomatic_complexity"] is None
         assert summary["provisional_average_cyclomatic_complexity"] is None
+
+    def test_caught_and_uncaught_assert_in_try_cyclomatic_metrics(self):
+        code = """
+def caught_assert(flag):
+    try:
+        assert flag
+    except AssertionError:
+        return False
+    return True
+
+def uncaught_assert(flag):
+    try:
+        assert flag
+    except ValueError:
+        return False
+    return True
+"""
+        cfgs = CFGBuilder.build_all(ast.parse(code))
+
+        caught = cfgs["caught_assert@2"]
+        assert caught.cyclomatic_status == "PARTIAL"
+        assert caught.is_provisional is True
+        assert caught.decision_points == {"except_handler": 1, "assert": 1}
+        assert caught.graph_cyclomatic == 3
+        assert caught.decision_cyclomatic == 3
+        assert caught.cyclomatic_discrepancy == 0
+        assert caught.unreachable_basic_blocks == 0
+        assert "Exception flow does not represent all statement-level implicit exceptions" in caught.limitations
+
+        uncaught = cfgs["uncaught_assert@9"]
+        assert uncaught.cyclomatic_status == "PARTIAL"
+        assert uncaught.is_provisional is True
+        assert uncaught.decision_points == {"except_handler": 1, "assert": 1}
+        assert uncaught.graph_cyclomatic == 3
+        assert uncaught.decision_cyclomatic == 3
+        assert uncaught.cyclomatic_discrepancy == 0
+        assert uncaught.unreachable_basic_blocks == 0

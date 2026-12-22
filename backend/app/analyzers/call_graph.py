@@ -8,14 +8,17 @@ from app.analyzers.function_index import (
     TRUSTED_FUNCTION_DECORATORS,
     _function_annotations,
     _immediately_invoked_lambdas,
+    bound_names,
+    iter_binding_nodes,
+)
+from app.analyzers.property_resolution import (
+    PropertyResolver,
+    unresolved_reason_code,
 )
 
-BUILTIN_CONTAINER_METHODS: Set[str] = {
-    "append", "extend", "pop", "insert", "remove", "clear",
-    "index", "count", "sort", "reverse", "copy",
-    "get", "keys", "values", "items", "update",
-    "add", "discard"
-}
+from app.analyzers.generator_delegation import Delegation, DelegationResolver
+
+from app.analyzers.container_receivers import BUILTIN_CONTAINER_METHODS, ContainerReceivers, Receiver
 
 
 class CallSite:
@@ -41,6 +44,8 @@ class CallSite:
         is_builtin: bool = False,
         is_in_async_loop: bool = False,
         generator_consumption: str = "deferred",
+        container_receiver: Optional[Receiver] = None,
+        delegation: Optional[Delegation] = None,
     ):
         self.caller_id = caller_id
         self.callee_id = callee_id
@@ -58,7 +63,9 @@ class CallSite:
         self.is_awaited = is_awaited
         self.is_consumed_generator = is_consumed_generator
         self.generator_consumption = generator_consumption
+        self.delegation = delegation
         self.is_builtin = is_builtin
+        self.container_receiver = container_receiver
         self.is_in_async_loop = is_in_async_loop
 
     def to_dict(self) -> Dict[str, Any]:
@@ -109,6 +116,8 @@ class CallGraph:
 
     def __init__(self, function_index: FunctionIndex):
         self.index = function_index
+        self.container_receivers = ContainerReceivers(function_index)
+        self.delegation_resolver = DelegationResolver(function_index)
         self.call_sites: List[CallSite] = []
         self.adj_list: Dict[str, Set[str]] = {fid: set() for fid in self.index.functions}
         self.reverse_adj_list: Dict[str, Set[str]] = {fid: set() for fid in self.index.functions}
@@ -117,6 +126,8 @@ class CallGraph:
         # __init_subclass__) whose cost is not modelled, per executing scope:
         # {"caller_id", "line", "class_name", "reason"}.
         self.dynamic_class_definitions: List[Dict[str, Any]] = []
+        # Resolves non-call attribute reads to the property getter they run.
+        self.property_resolver = PropertyResolver(self.index)
         self.sccs: List[List[str]] = []
         self.recursion_components: List[RecursionComponent] = []
         self.func_to_scc: Dict[str, int] = {}
@@ -150,6 +161,13 @@ class CallGraph:
         parent_stack: List[ast.AST] = []
         # Depth of class bodies being walked: their variable annotations run.
         class_depth = [0]
+        # Names bound by an enclosing comprehension, immediately invoked lambda
+        # or class body being walked: they hide the scope's own bindings, so
+        # they carry no receiver evidence from the enclosing function.
+        shadow_frames: List[Set[str]] = []
+
+        def shadowed_now() -> frozenset:
+            return frozenset().union(*shadow_frames) if shadow_frames else frozenset()
 
         caller_info = self.index.functions.get(caller_id)
         caller_params = set(caller_info.parameters) if caller_info else set()
@@ -196,17 +214,23 @@ class CallGraph:
 
             def _visit_comprehension_construct(self, generators: List[ast.comprehension], inner_nodes: List[ast.AST]):
                 pushed = 0
+                targets: Set[str] = set()
+                shadow_frames.append(targets)
                 try:
                     for gen in generators:
                         self.visit(gen.iter)
                         loop_stack.append(gen)
                         pushed += 1
                         self.visit(gen.target)
+                        for n in ast.walk(gen.target):
+                            if isinstance(n, ast.Name):
+                                targets.add(n.id)
                         for if_expr in gen.ifs:
                             self.visit(if_expr)
                     for n in inner_nodes:
                         self.visit(n)
                 finally:
+                    shadow_frames.pop()
                     for _ in range(pushed):
                         loop_stack.pop()
 
@@ -266,10 +290,20 @@ class CallGraph:
                 for kw in node.keywords:
                     self.visit(kw.value)
                 class_depth[0] += 1
+                # Names the class body binds hide module/function names of the
+                # same spelling for the statements in that body.
+                body_names: Set[str] = set()
+                for bound in iter_binding_nodes(node.body, eager_annotations=self.outer.index.eager_annotations):
+                    if isinstance(bound, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                        body_names.add(bound.name)
+                    else:
+                        body_names.update(bound_names(bound))
+                shadow_frames.append(body_names)
                 try:
                     for stmt in node.body:
                         self.visit(stmt)
                 finally:
+                    shadow_frames.pop()
                     class_depth[0] -= 1
                 for line, reason in self.outer.index.class_definition_effects(node):
                     self.outer.dynamic_class_definitions.append({
@@ -287,7 +321,16 @@ class CallGraph:
                 for d in node.args.defaults + [kd for kd in node.args.kw_defaults if kd]:
                     self.visit(d)
                 if id(node) in immediate_lambdas:
-                    self.visit(node.body)
+                    params = {
+                        a.arg
+                        for a in node.args.posonlyargs + node.args.args + node.args.kwonlyargs
+                    }
+                    params.update(a.arg for a in (node.args.vararg, node.args.kwarg) if a is not None)
+                    shadow_frames.append(params)
+                    try:
+                        self.visit(node.body)
+                    finally:
+                        shadow_frames.pop()
 
             def visit_AnnAssign(self, node: ast.AnnAssign):
                 self.visit(node.target)
@@ -298,44 +341,124 @@ class CallGraph:
                 if node.value is not None:
                     self.visit(node.value)
 
+            def visit_AugAssign(self, node: ast.AugAssign):
+                # ``obj.prop += 1`` reads the current value (the getter) and
+                # then writes it back; the receiver expression runs once.
+                if isinstance(node.target, ast.Attribute):
+                    self._record_property_read(node.target, as_read=True)
+                    self.visit(node.target.value)
+                else:
+                    self.visit(node.target)
+                self.visit(node.value)
+
             def visit_Attribute(self, node: ast.Attribute):
-                # Check if this attribute access is a property getter invocation (not a method call)
+                # A non-call attribute read may run a property getter. Writes and
+                # deletions run a setter/deleter instead and are not getter calls.
                 is_call_func = len(parent_stack) >= 2 and isinstance(parent_stack[-2], ast.Call) and parent_stack[-2].func is node
                 if not is_call_func:
-                    prop_name = node.attr
-                    for fid, finfo in self.outer.index.functions.items():
-                        if finfo.func_type == "property" and finfo.name == prop_name:
-                            is_in_loop = len(loop_stack) > 0
-                            loop_depth = len(loop_stack)
-                            site = CallSite(
-                                caller_id=caller_id,
-                                callee_id=fid,
-                                callee_name=f"{finfo.name}",
-                                lineno=node.lineno,
-                                col_offset=node.col_offset,
-                                is_in_loop=is_in_loop,
-                                loop_depth=loop_depth,
-                                enclosing_loop_id=f"loop@{loop_stack[-1].lineno}" if loop_stack else None,
-                                arg_descriptions=[],
-                                arg_classifications=[],
-                                is_resolved=True,
-                                call_node=None,
-                                is_builtin=False,
-                            )
-                            self.outer.call_sites.append(site)
-                            self.outer.adj_list.setdefault(caller_id, set()).add(fid)
-                            self.outer.reverse_adj_list.setdefault(fid, set()).add(caller_id)
-                            self.outer.index.functions[caller_id].call_sites.append(site)
+                    self._record_property_read(node)
                 if not is_call_func and self.outer.index.is_canonical_builtin_super_receiver(caller_id, node.value):
                     # Canonical `super()` has no arguments; skipping generic_visit avoids
                     # emitting a spurious `unresolved_external:super` site on `super().prop`.
                     return
                 self.generic_visit(node)
 
+            def _record_property_read(self, node: ast.Attribute, as_read: bool = False):
+                access = self.outer.property_resolver.resolve(
+                    caller_id, node, shadowed_now(), as_read=as_read
+                )
+                if not (access.is_resolved or access.is_unresolved):
+                    return
+                is_in_loop = len(loop_stack) > 0
+                loop_depth = len(loop_stack)
+                enclosing_loop_id = (
+                    f"loop@{getattr(loop_stack[-1], 'lineno', node.lineno)}" if loop_stack else None
+                )
+                if access.getter is not None:
+                    getter = access.getter
+                    site = CallSite(
+                        caller_id=caller_id,
+                        callee_id=getter.func_id,
+                        callee_name=f"{getter.name}",
+                        lineno=node.lineno,
+                        col_offset=node.col_offset,
+                        is_in_loop=is_in_loop,
+                        loop_depth=loop_depth,
+                        enclosing_loop_id=enclosing_loop_id,
+                        arg_descriptions=[],
+                        arg_classifications=[],
+                        is_resolved=True,
+                        call_node=None,
+                        is_builtin=False,
+                    )
+                    self.outer.call_sites.append(site)
+                    self.outer.adj_list.setdefault(caller_id, set()).add(getter.func_id)
+                    self.outer.reverse_adj_list.setdefault(getter.func_id, set()).add(caller_id)
+                    self.outer.index.functions[caller_id].call_sites.append(site)
+                    return
+                # A property of this name exists but the receiver or member is not
+                # established: one unresolved site, never one edge per candidate.
+                # The dotted name keeps it from matching a built-in by name.
+                try:
+                    expression = ast.unparse(node)
+                except Exception:  # pragma: no cover - unparse failure on odd trees
+                    expression = f"<expr>.{node.attr}"
+                if "." not in expression:
+                    expression = f"<expr>.{node.attr}"
+                site = CallSite(
+                    caller_id=caller_id,
+                    callee_id=None,
+                    callee_name=expression[:80],
+                    lineno=node.lineno,
+                    col_offset=node.col_offset,
+                    is_in_loop=is_in_loop,
+                    loop_depth=loop_depth,
+                    enclosing_loop_id=enclosing_loop_id,
+                    arg_descriptions=[],
+                    arg_classifications=[],
+                    is_resolved=False,
+                    unresolved_reason=unresolved_reason_code(node.attr, access.reason),
+                    call_node=None,
+                    is_builtin=False,
+                )
+                self.outer.call_sites.append(site)
+                self.outer.unresolved_calls.append(site)
+                self.outer.index.functions[caller_id].call_sites.append(site)
+
+            def visit_YieldFrom(self, node: ast.YieldFrom):
+                profile = self.outer.delegation_resolver.resolve(caller_id, node.value)
+                # Eager operand evaluation is still visited normally. For a
+                # proven generator, its existing call site carries the cost;
+                # otherwise one separate site represents delegated advancement.
+                first = len(self.outer.call_sites)
+                self.visit(node.value)
+                if profile.kind == "generator":
+                    return
+                operand = next((s for s in self.outer.call_sites[first:] if s.call_node is node.value), None)
+                known = profile.kind != "unknown"
+                site = CallSite(
+                    caller_id=caller_id, callee_id=None, callee_name="yield from",
+                    lineno=node.lineno, col_offset=node.col_offset,
+                    is_in_loop=bool(loop_stack), loop_depth=len(loop_stack),
+                    enclosing_loop_id=(f"loop@{getattr(loop_stack[-1], 'lineno', node.lineno)}" if loop_stack else None),
+                    arg_classifications=operand.arg_classifications if operand else [],
+                    is_resolved=False, is_builtin=known,
+                    unresolved_reason="builtin:yield_from" if known else "unresolved_yield_from",
+                    is_in_async_loop=any(isinstance(loop, ast.AsyncFor) for loop in loop_stack),
+                    delegation=profile,
+                )
+                self.outer.call_sites.append(site)
+                self.outer.index.functions[caller_id].call_sites.append(site)
+                if not known:
+                    self.outer.unresolved_calls.append(site)
+
             def _generator_consumption(self, node: ast.AST) -> str:
                 """Follow direct iterator arguments without assuming consumption by dynamic calls."""
                 current = node
                 for parent in reversed(parent_stack[:-1]):
+                    if isinstance(parent, ast.YieldFrom) and parent.value is current:
+                        profile = self.outer.delegation_resolver.resolve(caller_id, parent.value)
+                        return "full" if current is node and profile.kind == "generator" else "unknown"
                     if isinstance(parent, (ast.For, ast.AsyncFor)) and parent.iter is current:
                         return "full"
                     if isinstance(parent, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
@@ -380,6 +503,15 @@ class CallGraph:
                 immediate_lambdas.update(id(lam) for lam in _immediately_invoked_lambdas(node))
                 callee_info, unresolved_reason = self.outer.index.resolve_call(caller_id, node)
                 callee_name = self.outer._extract_callee_name(node.func)
+                delegation = None
+                if len(parent_stack) >= 2 and isinstance(parent_stack[-2], ast.YieldFrom):
+                    profile = self.outer.delegation_resolver.resolve(caller_id, node)
+                    if profile.kind == "generator":
+                        delegation = profile
+                    elif callee_info is not None and callee_info.is_generator:
+                        # The ordinary name resolver alone is insufficient proof
+                        # that this call invokes a particular generator.
+                        callee_info, unresolved_reason = None, "unproven_yield_from_target"
 
                 # Check if this call is the iterator expression of the innermost loop
                 is_in_iter_header = False
@@ -440,14 +572,33 @@ class CallGraph:
                 consumption = self._generator_consumption(node)
                 is_super_call = self.outer.index.is_canonical_builtin_super_call(caller_id, node)
 
+                receiver = None
+                # Preserve already resolved source targets (including super).
+                # Lambda/class/comprehension-local bindings are not represented
+                # by the caller's lexical function id.
+                if (callee_info is None and not is_super_call
+                        and isinstance(node.func, ast.Attribute)
+                        and callee_name in BUILTIN_CONTAINER_METHODS
+                        and not class_depth[0]
+                        and not any(isinstance(p, (ast.Lambda, ast.ListComp, ast.SetComp,
+                                                   ast.DictComp, ast.GeneratorExp))
+                                    for p in parent_stack[:-1])):
+                    receiver, target = self.outer.container_receivers.method(caller_id, node)
+                    if target is not None:
+                        callee_info, unresolved_reason = target, None
+                    elif receiver is not None:
+                        unresolved_reason = f"builtin_container:{receiver.kind}.{callee_name}"
+
+                if (callee_info is None and not class_depth[0]
+                        and not any(isinstance(p, (ast.Lambda, ast.ListComp, ast.SetComp,
+                                                   ast.DictComp, ast.GeneratorExp))
+                                    for p in parent_stack[:-1])
+                        and self.outer.container_receivers.is_deque_constructor(node)):
+                    unresolved_reason = "builtin:deque_constructor"
+
                 is_builtin = bool(
                     (unresolved_reason and unresolved_reason.startswith("builtin:"))
-                    or (
-                        not is_super_call
-                        and unresolved_reason
-                        and unresolved_reason.startswith("dynamic_dispatch:")
-                        and callee_name in BUILTIN_CONTAINER_METHODS
-                    )
+                    or receiver is not None
                 )
 
                 if callee_info is not None:
@@ -468,6 +619,7 @@ class CallGraph:
                         is_awaited=is_awaited,
                         is_consumed_generator=consumption in ("one", "full"),
                         generator_consumption=consumption,
+                        delegation=delegation,
                         is_builtin=False,
                         is_in_async_loop=is_in_async_loop,
                     )
@@ -494,6 +646,7 @@ class CallGraph:
                         is_consumed_generator=consumption in ("one", "full"),
                         generator_consumption=consumption,
                         is_builtin=is_builtin,
+                        container_receiver=receiver,
                         is_in_async_loop=is_in_async_loop,
                     )
                     self.outer.call_sites.append(site)

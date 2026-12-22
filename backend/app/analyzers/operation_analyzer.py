@@ -176,9 +176,25 @@ class LocalTypeInference:
         return "unknown"
 
     @staticmethod
-    def infer_annotation_type(ann: Optional[ast.AST]) -> str:
+    def infer_annotation_type(
+        ann: Optional[ast.AST], shadowed_names: Optional[Set[str]] = None
+    ) -> str:
+        """Built-in container/scalar type named by an annotation, else 'unknown'.
+
+        When ``shadowed_names`` is given, an annotation whose root name is
+        rebound in this scope or an enclosing one (for example a parameter or
+        local named ``list``) is not treated as the built-in type.
+        """
         if ann is None:
             return "unknown"
+        if shadowed_names:
+            root: Optional[ast.AST] = ann
+            while isinstance(root, ast.Subscript):
+                root = root.value
+            if isinstance(root, ast.Attribute):
+                root = root.value
+            if isinstance(root, ast.Name) and root.id in shadowed_names:
+                return "unknown"
         if isinstance(ann, ast.Name):
             if ann.id in ("str", "int", "float", "bool", "list", "dict", "set", "tuple"):
                 return ann.id
@@ -1127,7 +1143,7 @@ class OperationAnalyzer:
 
         return shadowed_names
 
-    def analyze(self, tree: ast.AST, eager_annotations: Optional[bool] = None, module_tree: Optional[ast.Module] = None) -> OperationReport:
+    def analyze(self, tree: ast.AST, eager_annotations: Optional[bool] = None, module_tree: Optional[ast.Module] = None, container_calls: Optional[Dict[int, str]] = None) -> OperationReport:
         """Report for one lexical execution scope.
 
         ``tree`` is a module (its top-level code) or a function (its own
@@ -1147,7 +1163,7 @@ class OperationAnalyzer:
         shadowed_names = self.get_shadowed_names(body, tree=tree, module_tree=module_tree)
         comp_shadows = self.get_comprehension_shadows(body, tree=tree)
         self._inspect_allocations(body, report, walk, shadowed_names=shadowed_names, comp_shadows=comp_shadows)
-        self._inspect_calls_and_operations(body, report, walk, tree, module_tree, shadowed_names=shadowed_names)
+        self._inspect_calls_and_operations(body, report, walk, tree, module_tree, shadowed_names=shadowed_names, container_calls=container_calls)
         self._record_deferred_callbacks(body, report, kind, eager_annotations)
         return report
 
@@ -1210,7 +1226,7 @@ class OperationAnalyzer:
                     "node": lam,
                 })
 
-    def analyze_all_scopes(self, tree: ast.AST) -> OperationReport:
+    def analyze_all_scopes(self, tree: ast.AST, container_calls: Optional[Dict[int, str]] = None) -> OperationReport:
         """File-wide diagnostics: every scope analysed separately, then merged.
 
         Used for whole-file optimization suggestions. Each scope (the module
@@ -1224,7 +1240,7 @@ class OperationAnalyzer:
         eager = annotations_evaluated_eagerly(tree) if isinstance(tree, ast.Module) else None
         module_tree = tree if isinstance(tree, ast.Module) else None
         for scope in scopes:
-            part = self.analyze(scope, eager_annotations=eager, module_tree=module_tree)
+            part = self.analyze(scope, eager_annotations=eager, module_tree=module_tree, container_calls=container_calls)
             merged.operations.extend(part.operations)
             merged.deferred_callbacks.extend(part.deferred_callbacks)
             merged.repeated_callbacks.extend(part.repeated_callbacks)
@@ -1368,6 +1384,7 @@ class OperationAnalyzer:
         scope_node: Optional[ast.AST] = None,
         module_tree: Optional[ast.Module] = None,
         shadowed_names: Optional[Set[str]] = None,
+        container_calls: Optional[Dict[int, str]] = None,
     ):
         # 1. Identify all nodes located inside loops of this scope and their depth.
         nodes = list(walk(body))
@@ -1394,7 +1411,7 @@ class OperationAnalyzer:
                         )
 
         # 2. Local type inference over this scope's own statements only
-        self._analyze_scope_operations(body, loop_depths, report, walk, scope_node, module_tree, shadowed_names=shadowed_names)
+        self._analyze_scope_operations(body, loop_depths, report, walk, scope_node, module_tree, shadowed_names=shadowed_names, container_calls=container_calls)
 
     def _analyze_scope_operations(
         self,
@@ -1405,10 +1422,21 @@ class OperationAnalyzer:
         tree: Optional[ast.AST] = None,
         module_tree: Optional[ast.Module] = None,
         shadowed_names: Optional[Set[str]] = None,
+        container_calls: Optional[Dict[int, str]] = None,
     ):
-        env: Dict[str, str] = {}
         if shadowed_names is None:
             shadowed_names = self.get_shadowed_names(statements, tree=tree, module_tree=module_tree)
+        env: Dict[str, str] = {}
+        # Seed parameters from their annotations so membership (and other
+        # type-dependent operations) can use declared container types.
+        if isinstance(tree, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            args = tree.args
+            for arg in list(args.posonlyargs) + list(args.args) + list(args.kwonlyargs):
+                if arg.annotation is None:
+                    continue
+                ann_type = LocalTypeInference.infer_annotation_type(arg.annotation, shadowed_names)
+                if ann_type != "unknown":
+                    env[arg.arg] = ann_type
 
         def inspect_node_operations(node: ast.AST, env_map: Dict[str, str]):
             # Nested def/class bodies are deferred: only their definition-time
@@ -1440,6 +1468,11 @@ class OperationAnalyzer:
                         func_name = child.func.id
                     elif isinstance(child.func, ast.Attribute):
                         func_name = child.func.attr
+
+                    if (container_calls is not None and isinstance(child.func, ast.Attribute)
+                            and func_name in ("copy", "sort", "insert")
+                            and id(child) not in container_calls):
+                        continue
 
                     if func_name in ("list", "copy"):
                         report.has_list_copy = True
@@ -1474,7 +1507,8 @@ class OperationAnalyzer:
                                 "consider sorting once before the loop."
                             )
 
-                    elif func_name == "insert" and isinstance(child.func, ast.Attribute):
+                    elif (func_name == "insert" and isinstance(child.func, ast.Attribute)
+                          and (container_calls is None or container_calls.get(id(child)) == "list")):
                         if child.args and isinstance(child.args[0], ast.Constant) and child.args[0].value == 0:
                             report.has_quadratic_insert = True
                             if in_loop:
@@ -1506,17 +1540,12 @@ class OperationAnalyzer:
                         if isinstance(op, (ast.In, ast.NotIn)):
                             comparator = child.comparators[idx] if idx < len(child.comparators) else None
                             comp_type = LocalTypeInference.infer_expr_type(comparator, env_map)
+                            # Membership cost relies only on type/binding evidence
+                            # (literals, constructors, assignments, aliases and
+                            # parameter annotations). Identifier spelling is not
+                            # evidence of the container type.
                             is_list_or_unknown = comp_type not in ("set", "dict")
                             basis = f"Local type inference classified the container as '{comp_type}'."
-                            if isinstance(comparator, ast.Name):
-                                cname = comparator.id.lower()
-                                if "set" in cname or "dict" in cname or "map" in cname:
-                                    if is_list_or_unknown:
-                                        basis = (
-                                            f"No proven container type; the name '{comparator.id}' "
-                                            "heuristically suggests a set/dict for O(1) membership."
-                                        )
-                                    is_list_or_unknown = False
 
                             report.operations.append({
                                 "name": "membership",

@@ -823,19 +823,19 @@ def drain(arr):
 
 def test_g3_list_pop_at_index_zero():
     code = """
-def drain_front(arr):
+def drain_front(arr: list):
     for i in range(len(arr)):
         arr.pop(0)
 """
     res = parse_and_analyze(code)
-    # See test_g2: the quadratic shift cost stays the known bound (issue #125).
+    # A list annotation establishes both len() and pop() semantics.
     assert res.known_time_complexity == "O(n²)"
-    assert res.time_complexity.startswith("Unknown")
+    assert res.time_complexity == "O(n²)"
 
 
 def test_g4_list_insert_at_index_zero():
     code = """
-def prepend_all(arr, items):
+def prepend_all(arr: list, items):
     for x in items:
         arr.insert(0, x)
 """
@@ -845,14 +845,14 @@ def prepend_all(arr, items):
 
 def test_g5_list_copy():
     code = """
-def duplicate(arr):
+def duplicate(arr: list):
     for i in range(len(arr)):
         arr.copy()
 """
     res = parse_and_analyze(code)
-    # See test_g2: the quadratic copy cost stays the known bound (issue #125).
+    # A list annotation establishes both len() and copy() semantics.
     assert res.known_time_complexity == "O(n²)"
-    assert res.time_complexity.startswith("Unknown")
+    assert res.time_complexity == "O(n²)"
 
 
 def test_g6_list_membership():
@@ -880,7 +880,7 @@ def slice_all(arr):
 
 def test_g8_dictionary_lookup():
     code = """
-def lookup_keys(mapping, keys):
+def lookup_keys(mapping: dict, keys):
     for k in keys:
         mapping.get(k)
 """
@@ -890,7 +890,7 @@ def lookup_keys(mapping, keys):
 
 def test_g9_set_membership():
     code = """
-def check_set(unique_set, items):
+def check_set(unique_set: set, items):
     for item in items:
         if item in unique_set:
             pass
