@@ -65,6 +65,19 @@ jobs:
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
+      postgres-upgrade:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: ${{ github.run_id }}
+          POSTGRES_DB: migration_upgrade_test
+        ports:
+          - 5433:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d migration_upgrade_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     env:
       DATABASE_URL: postgresql+psycopg://postgres:${{ github.run_id }}@localhost:5432/migration_test
     steps:
@@ -202,6 +215,13 @@ jobs:
           print(f"Verified identity columns: {sorted(new_columns)}")
           print("Verified user identity and ownership constraints and index")
           PY
+
+      # Use a second database so the fresh-install check remains independent.
+      - name: Verify data survives PostgreSQL schema upgrades
+        working-directory: backend
+        env:
+          DATABASE_URL: postgresql+psycopg://postgres:${{ github.run_id }}@localhost:5433/migration_upgrade_test
+        run: uv run python scripts/verify_postgres_upgrade.py
 
   frontend-check:
     name: Frontend Validation (Lint, Typecheck, Build)
