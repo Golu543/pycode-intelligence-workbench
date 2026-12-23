@@ -1684,6 +1684,34 @@ class FunctionIndex:
                 ):
                     class_info.has_wildcard_import = True
 
+        # A class attribute can be monkey-patched outside its class body. Any
+        # syntactic write makes dispatch through that attribute uncertain.
+        module_node = self.module_func.node if self.module_func else None
+        if module_node is not None:
+            for node in ast.walk(module_node):
+                targets: List[ast.AST] = []
+                if isinstance(node, ast.Assign):
+                    targets = list(node.targets)
+                elif isinstance(node, (ast.AnnAssign, ast.AugAssign)):
+                    targets = [node.target]
+                elif isinstance(node, ast.Delete):
+                    targets = list(node.targets)
+                for target in targets:
+                    if isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name):
+                        for owner in self.name_to_classes.get(target.value.id, []):
+                            owner.rebound_attributes.add(target.attr)
+                if (
+                    isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Name)
+                    and node.func.id == "setattr"
+                    and len(node.args) >= 2
+                    and isinstance(node.args[0], ast.Name)
+                    and isinstance(node.args[1], ast.Constant)
+                    and isinstance(node.args[1].value, str)
+                ):
+                    for owner in self.name_to_classes.get(node.args[0].id, []):
+                        owner.rebound_attributes.add(node.args[1].value)
+
     @staticmethod
     def is_canonical_super_receiver(expr: ast.AST) -> bool:
         """True when ``expr`` is the canonical zero-argument ``super()`` expression."""
@@ -1986,6 +2014,167 @@ class FunctionIndex:
 
         return None
 
+    def _resolve_class_name_in_scope(
+        self, caller: FunctionInfo, name: str
+    ) -> Optional[ClassInfo]:
+        """Resolve a simple class name without crossing a possible lexical rebinding."""
+        if name in caller.shadowed_names or caller.has_wildcard_import:
+            return None
+        current = caller.parent_scope_id
+        while current is not None:
+            if current.startswith("class:"):
+                owner = self.classes.get(current)
+                if owner is None or owner.has_wildcard_import or name in owner.rebound_attributes:
+                    return None
+            elif current == "<module>":
+                if self._has_module_wildcard_import or name in self._module_rebound_names:
+                    return None
+            else:
+                scope = self.functions.get(current)
+                if scope is None or scope.has_wildcard_import or name in scope.local_variables:
+                    return None
+
+            candidates = [
+                cls for cls in self.name_to_classes.get(name, [])
+                if cls.parent_scope_id == current and not cls.is_conditional
+            ]
+            if candidates:
+                return candidates[0] if len(candidates) == 1 else None
+            if current == "<module>":
+                break
+            if current.startswith("class:"):
+                parent = self.classes.get(current)
+                current = parent.parent_scope_id if parent else None
+            else:
+                parent = self.functions.get(current)
+                current = parent.parent_scope_id if parent else None
+        return None
+
+    def _direct_static_bases(self, cls: ClassInfo) -> Optional[List[ClassInfo]]:
+        """Return all locally proven direct bases; None means hierarchy is dynamic/ambiguous."""
+        if cls.is_conditional or self._has_dynamic_class_modifiers(cls):
+            return None
+        if not cls.node.bases:
+            return []
+        bases: List[ClassInfo] = []
+        for expr in cls.node.bases:
+            if isinstance(expr, ast.Name) and expr.id == "object":
+                continue
+            if not isinstance(expr, ast.Name) or expr.id in self.name_to_funcs:
+                return None
+            _, candidates = self._resolve_lexically_visible_classes(
+                cls, expr.id, check_shadowing=True
+            )
+            if len(candidates) != 1:
+                return None
+            base = candidates[0]
+            if base.is_conditional or self._has_dynamic_class_modifiers(base):
+                return None
+            if base.class_id == cls.class_id or base in bases:
+                return None
+            bases.append(base)
+        return bases
+
+    def _static_class_mro(
+        self, cls: ClassInfo, active: Optional[Set[str]] = None
+    ) -> Optional[List[ClassInfo]]:
+        """Compute C3 MRO only when every class and direct base is statically proven."""
+        active = set(active or ())
+        if cls.class_id in active:
+            return None
+        active.add(cls.class_id)
+        bases = self._direct_static_bases(cls)
+        if bases is None:
+            return None
+        if not bases:
+            return [cls]
+        sequences: List[List[ClassInfo]] = []
+        for base in bases:
+            base_mro = self._static_class_mro(base, active)
+            if base_mro is None:
+                return None
+            sequences.append(list(base_mro))
+        sequences.append(list(bases))
+        merged: List[ClassInfo] = []
+        while any(sequences):
+            sequences = [seq for seq in sequences if seq]
+            candidate = None
+            for seq in sequences:
+                head = seq[0]
+                if all(head not in other[1:] for other in sequences):
+                    candidate = head
+                    break
+            if candidate is None:
+                return None
+            merged.append(candidate)
+            for seq in sequences:
+                if seq and seq[0] is candidate:
+                    seq.pop(0)
+        return [cls] + merged
+
+    def _resolve_method_in_mro(
+        self, receiver_class: ClassInfo, attr_name: str
+    ) -> Optional[FunctionInfo]:
+        """Resolve the first effective method in a proven C3 MRO."""
+        mro = self._static_class_mro(receiver_class)
+        if mro is None:
+            return None
+        for owner in mro:
+            if (
+                owner.has_wildcard_import
+                or attr_name in owner.rebound_attributes
+                or "__getattribute__" in owner.rebound_attributes
+                or self.class_methods.get((owner.class_id, "__getattribute__"))
+            ):
+                # Custom attribute lookup can redirect even an otherwise
+                # statically visible method access.
+                return None
+            matches = self.class_methods.get((owner.class_id, attr_name), [])
+            if len(matches) > 1:
+                return None
+            if matches:
+                target = matches[0]
+                if target.is_conditional or target.has_unknown_decorator or target.func_type == "property":
+                    return None
+                return target
+        return None
+
+    def _receiver_class_for_call(self, caller: FunctionInfo, receiver: ast.AST) -> Optional[ClassInfo]:
+        """Infer a receiver class only from self/cls or an explicit annotation/constructor."""
+        if isinstance(receiver, ast.Name) and receiver.id in {"self", "cls"}:
+            expected_kind = "method" if receiver.id == "self" else "class_method"
+            if caller.func_type == expected_kind and caller.parent_scope_id and caller.parent_scope_id.startswith("class:"):
+                return self.classes.get(caller.parent_scope_id)
+
+        type_name = None
+        if isinstance(receiver, ast.Name):
+            # A visible class name is a class-object receiver, not an instance.
+            class_object = self._resolve_class_name_in_scope(caller, receiver.id)
+            if class_object is not None:
+                return class_object
+            type_name = caller.param_annotations.get(receiver.id)
+            if not type_name and isinstance(caller.node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                assignments = []
+                for stmt in ast.walk(caller.node):
+                    if isinstance(stmt, (ast.Assign, ast.AnnAssign)):
+                        targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
+                        if any(isinstance(t, ast.Name) and t.id == receiver.id for t in targets):
+                            value = stmt.value
+                            if isinstance(value, ast.Call) and isinstance(value.func, ast.Name):
+                                assignments.append(value.func.id)
+                            else:
+                                assignments.append(None)
+                if len(assignments) == 1:
+                    type_name = assignments[0]
+        if not type_name:
+            return None
+        # Deliberately support only a plain class name annotation; Optional,
+        # unions, forward-reference expressions and imported aliases stay dynamic.
+        type_name = type_name.strip().strip("'").strip('"')
+        if not type_name.isidentifier():
+            return None
+        return self._resolve_class_name_in_scope(caller, type_name)
+
     def resolve_call(
         self, caller_id: str, call_node: ast.Call
     ) -> Tuple[Optional[FunctionInfo], Optional[str]]:
@@ -2052,13 +2241,33 @@ class FunctionIndex:
         # Case 2: Method call: self.method(...), cls.method(...), or canonical super().method(...)
         elif isinstance(call_node.func, ast.Attribute):
             attr_name = call_node.func.attr
-            if isinstance(call_node.func.value, ast.Name) and call_node.func.value.id in ("self", "cls"):
-                # Method call within class
-                if caller.parent_scope_id and caller.parent_scope_id.startswith("class:"):
-                    for candidate in self.functions.values():
-                        if candidate.parent_scope_id == caller.parent_scope_id and candidate.name == attr_name:
-                            return candidate, None
-                return None, f"unresolved_method:{attr_name}"
+            # Instance attribute writes can replace a method even when the
+            # receiver's annotated class and MRO are known.
+            module_node = self.module_func.node if self.module_func else None
+            if module_node is not None and any(
+                isinstance(node, ast.Attribute)
+                and node.attr == attr_name
+                and isinstance(node.ctx, (ast.Store, ast.Del))
+                for node in ast.walk(module_node)
+            ):
+                return None, f"dynamic_dispatch:{attr_name}"
+
+            receiver_class = self._receiver_class_for_call(caller, call_node.func.value)
+            if receiver_class is not None:
+                target = self._resolve_method_in_mro(receiver_class, attr_name)
+                is_class_receiver = (
+                    isinstance(call_node.func.value, ast.Name)
+                    and (
+                        call_node.func.value.id == "cls"
+                        or self._resolve_class_name_in_scope(caller, call_node.func.value.id) is not None
+                    )
+                )
+                if is_class_receiver and target is not None and target.func_type == "method":
+                    # Access through a class does not bind an instance method.
+                    target = None
+                if target is not None:
+                    return target, None
+                return None, f"dynamic_dispatch:{attr_name}"
 
             if self.is_canonical_super_call(call_node) is not None:
                 target = self._resolve_super_method(caller, attr_name)
