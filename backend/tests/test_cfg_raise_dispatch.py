@@ -622,3 +622,53 @@ def test_implicit_exceptions_in_except_star_try_keep_candidate_subgroups():
         for reason in cfg.limitations
     )
     assert_partial_invariants(cfg)
+
+def test_suppress_inside_except_star_handler_cancels_deferred_handler_outcome():
+    cfg = build("""
+        from contextlib import suppress
+
+        def subject():
+            try:
+                raise ExceptionGroup("g", [ValueError(), TypeError()])
+            except* ValueError:
+                with suppress(RuntimeError):
+                    raise RuntimeError("handled")
+            except* TypeError:
+                pass
+    """)
+    assert sorted(reachable_handlers(cfg)) == ["except* TypeError", "except* ValueError"]
+    assert not group_residual_blocks(cfg)
+    assert not any(
+        edge.edge_type == "raise" and edge.target == cfg.exit_id
+        for edge in cfg.edges
+    )
+    [continuation] = continuation_blocks(cfg)
+    assert not continuation.is_unreachable
+    assert_partial_invariants(cfg)
+
+
+def test_outer_suppress_cancels_deferred_except_star_outcome():
+    cfg = build("""
+        from contextlib import suppress
+
+        def subject():
+            with suppress(RuntimeError):
+                try:
+                    raise ExceptionGroup("g", [ValueError()])
+                except* ValueError:
+                    raise RuntimeError("boom")
+            return 1
+    """)
+    assert reachable_handlers(cfg) == ["except* ValueError"]
+    [outcome] = group_residual_blocks(cfg)
+    assert outcome.label == "except* handler outcome"
+    assert not outcome.is_unreachable
+    assert not any(
+        edge.edge_type == "raise" and edge.target == cfg.exit_id
+        for edge in cfg.edges
+    )
+    assert any(
+        block.terminator_type == "return" and not block.is_unreachable
+        for block in cfg.nodes.values()
+    )
+    assert_partial_invariants(cfg)

@@ -18,6 +18,35 @@ The analyzer enforces an absolute zero-execution boundary:
 
 Theoretical estimates must not be confused with hardware-dependent runtime benchmarks. Wall-clock runtimes depend on interpreter overhead, JIT compilation, caching, memory hierarchy, and operating system scheduling; static analysis derives asymptotic growth rates with respect to symbolic input sizes.
 
+### Selected standard-library sequence operations
+
+The analyzer recognizes the following documented families after a visible,
+unconditional absolute import proves the origin. Direct and qualified imports,
+including `as` aliases, are supported. Shadowed or rebound names, unproven
+sequence types, opaque imports and unsupported APIs remain unresolved.
+
+| Standard-library call | Time | Effect |
+| --- | --- | --- |
+| [`heapq`](https://docs.python.org/3/library/heapq.html) `heappush`, `heappop`, `heapreplace`, `heappushpop` | O(log n) | Updates a built-in list in place (push may grow it, pop shrinks it). |
+| `heapq.heapify` | O(n) | Reorders a list in place, unlike repeated heap pushes. |
+| [`bisect`](https://docs.python.org/3/library/bisect.html) `bisect`, `bisect_left`, `bisect_right` | O(log n) | Searches a list or tuple without mutation; a fixed literal upper bound can make the search constant. |
+| `bisect.insort`, `insort_left`, `insort_right` | O(n) | Searches and then shifts list items to insert one; bounding the search does not bound the shifting. |
+
+Here `n` is the input sequence length at the operation (its maximum over
+calls when used in a loop), not the number of items in the search key. When
+the sequence size is independent of the surrounding loop bounds, it is shown
+as `m` in the composed expression. A growing call directly inside iteration
+over the same list leaves the loop cardinality unresolved.
+
+These are upper bounds under unit-cost comparison/indexing and amortized list
+resizing; the operations require O(1) auxiliary work space, excluding input
+storage, capacity changes and eager argument evaluation. Repeated insertions
+into a named list in a bounded loop can retain one extra slot per call; the
+function's memory bound includes those slots. An accepted built-in
+type annotation is an assumption about the actual argument, not runtime type
+checking. Custom sequences and key callbacks, dynamic search bounds or starred
+argument unpacking are not modeled. Source and imports are never executed.
+
 ---
 
 ## 2. AST Parsing Boundary and Safety Limits

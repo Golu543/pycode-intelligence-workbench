@@ -69,6 +69,11 @@ TRUSTED_CLASS_DECORATORS = frozenset({
 })
 # Metaclasses whose class creation does not run user code.
 KNOWN_METACLASSES = frozenset({"builtins.type", "abc.ABCMeta"})
+# Standard-library context managers with statically modeled cleanup/suppression
+# semantics, keyed by fully qualified origin (see FunctionIndex.resolve_origin).
+TRUSTED_CONTEXT_MANAGERS = frozenset({
+    "contextlib.suppress",
+})
 # Built-in names that may be used without an import.
 _BUILTIN_ORIGINS = frozenset({"staticmethod", "classmethod", "property", "type", "list", "dict", "set", "tuple", "len", "sum", "min", "max", "sorted"})
 _SOURCE_BINDING = "<source>"
@@ -565,6 +570,15 @@ class FunctionIndex:
         # deletion or setattr() (e.g. ``dataclasses.dataclass = custom``).
         # The origin and everything under it is no longer trusted.
         self.reassigned_origins: Set[str] = set()
+        self._has_dynamic_globals_mutation: bool = False
+        self._has_dynamic_sys_modules_mutation: bool = False
+        # Lexical scope-level origin tables for scope-aware resolve_origin().
+        self._module_node: Optional[ast.Module] = None
+        self._scope_origins: Dict[ast.AST, Dict[str, List[Tuple[str, int, int, bool]]]] = {}
+        self._scope_parents: Dict[ast.AST, Optional[ast.AST]] = {}
+        self._scope_globals: Dict[ast.AST, Set[str]] = {}
+        self._scope_nonlocals: Dict[ast.AST, Set[str]] = {}
+        self._scope_aliases: Dict[ast.AST, Dict[str, List[Tuple[ast.expr, ast.AST]]]] = {}
 
     @classmethod
     def from_ast(cls, tree: ast.AST) -> "FunctionIndex":
@@ -578,6 +592,9 @@ class FunctionIndex:
 
         self.eager_annotations = annotations_evaluated_eagerly(tree)
         self.name_origins = self._collect_name_origins(tree)
+        self._collect_scope_origins(tree)
+        self._has_dynamic_globals_mutation = False
+        self._has_dynamic_sys_modules_mutation = False
         self.reassigned_origins = self._collect_reassigned_origins(tree)
         self._has_module_wildcard_import = self._has_wildcard_import_in_scope(tree.body)
 
@@ -798,33 +815,412 @@ class FunctionIndex:
                 self.wildcard_uncertain_globals[name] = exposed[0]
 
     def _collect_reassigned_origins(self, tree: ast.AST) -> Set[str]:
-        """Origins rebound by the source through a module attribute.
+        """Origins rebound by the source through a module attribute or namespace dict.
 
         Covers ``mod.attr = ...`` (also augmented, annotated, tuple and
-        ``for`` targets), ``del mod.attr`` and ``setattr(mod, "attr", ...)``.
+        ``for`` targets), ``del mod.attr``, ``setattr(mod, "attr", ...)``,
+        ``globals()[key] = ...``, ``sys.modules[key] = ...``, and mutating
+        dict methods on ``globals()`` / ``sys.modules``, including simple
+        module and namespace-dict aliases (e.g. ``cl = contextlib``,
+        ``g = globals()``, ``mods = sys.modules``).
         A ``setattr``/``delattr`` with a non-constant name marks the whole
         object as rebound.
         """
         reassigned: Set[str] = set()
-        for node in ast.walk(tree):
+        _GLOBALS_DICT = "<globals>"
+        _MODULE_DICT_PREFIX = "<module_dict>:"
+        _LOCALS_DICT_PREFIX = "<locals_dict>:"
+        locals_scopes: Dict[str, ast.AST] = {}
+
+        def taint_global_name(name: str) -> None:
+            if self._module_node is not None:
+                module_origins = self._scope_origins.get(self._module_node)
+                if module_origins is not None:
+                    module_origins.setdefault(name, []).append((_SOURCE_BINDING, 0, 0, False))
+            self.name_origins.setdefault(name, set()).add(_SOURCE_BINDING)
+
+        def apply_dict_mutation(bases: Set[str], const_key: Optional[str]) -> None:
+            if _GLOBALS_DICT in bases:
+                if const_key is not None:
+                    taint_global_name(const_key)
+                else:
+                    self._has_dynamic_globals_mutation = True
+            if "sys.modules" in bases:
+                if const_key is not None:
+                    reassigned.add(const_key)
+                else:
+                    self._has_dynamic_sys_modules_mutation = True
+            for base in bases:
+                if base.startswith(_MODULE_DICT_PREFIX):
+                    mod = base[len(_MODULE_DICT_PREFIX):]
+                    reassigned.add(f"{mod}.{const_key}" if const_key is not None else mod)
+                elif base.startswith(_LOCALS_DICT_PREFIX):
+                    target_scope = locals_scopes.get(base)
+                    scope_origins = self._scope_origins.get(target_scope) if target_scope is not None else None
+                    if scope_origins is not None:
+                        if const_key is not None:
+                            scope_origins.setdefault(const_key, []).append((_SOURCE_BINDING, 0, 0, False))
+                        else:
+                            for entries in scope_origins.values():
+                                entries.append((_SOURCE_BINDING, 0, 0, False))
+
+        def resolve_candidates(expr: ast.AST, current_scope: ast.AST) -> Set[str]:
+            if current_scope not in self._scope_origins:
+                origin = self._resolve_raw(expr)
+                return {origin} if origin else set()
+
+            results: Set[str] = set()
+            visited: Set[Tuple[int, str]] = set()
+
+            def walk_expr(node: ast.AST, scope: ast.AST) -> Set[str]:
+                if isinstance(node, ast.Name):
+                    name = node.id
+                    cur: Optional[ast.AST] = scope
+                    while cur is not None:
+                        if cur is not self._module_node and name in self._scope_globals.get(cur, ()):
+                            cur = self._module_node
+                            continue
+                        if name in self._scope_nonlocals.get(cur, ()):
+                            cur = self._scope_parents.get(cur)
+                            continue
+                        entries = self._scope_origins.get(cur, {}).get(name)
+                        alias_exprs = self._scope_aliases.get(cur, {}).get(name, [])
+                        if entries or alias_exprs:
+                            found: Set[str] = set()
+                            if entries:
+                                for origin, _, _, _ in entries:
+                                    if origin != _SOURCE_BINDING:
+                                        found.add(origin)
+                            key = (id(cur), name)
+                            if alias_exprs and key not in visited:
+                                visited.add(key)
+                                for rhs, rhs_scope in alias_exprs:
+                                    found.update(walk_expr(rhs, rhs_scope))
+                            return found
+                        cur = self._scope_parents.get(cur)
+                    if name in _BUILTIN_ORIGINS:
+                        return {f"builtins.{name}"}
+                    if name in ("globals", "vars"):
+                        return {f"builtins.{name}"}
+                    return set()
+                if isinstance(node, ast.Attribute):
+                    bases = walk_expr(node.value, scope)
+                    prefix = _MODULE_DICT_PREFIX if node.attr == "__dict__" else ""
+                    suffix = "" if node.attr == "__dict__" else f".{node.attr}"
+                    return {
+                        f"{prefix}{base}{suffix}"
+                        for base in bases
+                        if base
+                        and not base.startswith("builtins.")
+                        and base != _GLOBALS_DICT
+                        and not base.startswith((_MODULE_DICT_PREFIX, _LOCALS_DICT_PREFIX))
+                    }
+                if isinstance(node, ast.Call):
+                    func_origins = walk_expr(node.func, scope)
+                    if not node.args and not node.keywords:
+                        if "builtins.globals" in func_origins:
+                            return {_GLOBALS_DICT}
+                        if "builtins.vars" in func_origins:
+                            if scope is self._module_node:
+                                return {_GLOBALS_DICT}
+                            key = f"{_LOCALS_DICT_PREFIX}{id(scope)}"
+                            locals_scopes[key] = scope
+                            return {key}
+                    if len(node.args) == 1 and not node.keywords and "builtins.vars" in func_origins:
+                        bases = walk_expr(node.args[0], scope)
+                        return {
+                            f"{_MODULE_DICT_PREFIX}{base}"
+                            for base in bases
+                            if base
+                            and not base.startswith("builtins.")
+                            and base != _GLOBALS_DICT
+                            and not base.startswith((_MODULE_DICT_PREFIX, _LOCALS_DICT_PREFIX))
+                        }
+                    return set()
+                if isinstance(node, ast.Subscript):
+                    bases = walk_expr(node.value, scope)
+                    found: Set[str] = set()
+                    const_key = (
+                        node.slice.value
+                        if isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, str)
+                        else None
+                    )
+                    if "sys.modules" in bases:
+                        if const_key is not None:
+                            found.add(const_key)
+                        else:
+                            self._has_dynamic_sys_modules_mutation = True
+                    if _GLOBALS_DICT in bases:
+                        if const_key is not None:
+                            if self._module_node is not None:
+                                found.update(walk_expr(ast.Name(id=const_key), self._module_node))
+                        else:
+                            # Attribute/object mutations through an unknown globals() key can
+                            # mutate a shared module object in-place, affecting local imports
+                            # as well as module-level bindings.
+                            self._has_dynamic_sys_modules_mutation = True
+                    for base in bases:
+                        if base.startswith(_MODULE_DICT_PREFIX):
+                            mod = base[len(_MODULE_DICT_PREFIX):]
+                            if const_key is not None:
+                                found.add(f"{mod}.{const_key}")
+                            else:
+                                reassigned.add(mod)
+                        elif base.startswith(_LOCALS_DICT_PREFIX):
+                            target_scope = locals_scopes.get(base)
+                            if const_key is not None and target_scope is not None:
+                                found.update(walk_expr(ast.Name(id=const_key), target_scope))
+                            else:
+                                self._has_dynamic_sys_modules_mutation = True
+                    return found
+                return set()
+
+            results.update(walk_expr(expr, current_scope))
+            return results
+
+        def walk_scope(node: ast.AST, current_scope: ast.AST) -> None:
             if isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del)):
-                origin = self._resolve_raw(node)
-                if origin:
-                    reassigned.add(origin)
+                reassigned.update(resolve_candidates(node, current_scope))
+            elif isinstance(node, ast.Subscript) and isinstance(node.ctx, (ast.Store, ast.Del)):
+                bases = resolve_candidates(node.value, current_scope)
+                const_key = (
+                    node.slice.value
+                    if isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, str)
+                    else None
+                )
+                apply_dict_mutation(bases, const_key)
             elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
                     and node.func.id in ("setattr", "delattr") and node.args):
-                owner = self._resolve_raw(node.args[0])
-                if not owner:
-                    continue
+                owners = resolve_candidates(node.args[0], current_scope)
                 name = node.args[1] if len(node.args) > 1 else None
-                if isinstance(name, ast.Constant) and isinstance(name.value, str):
-                    reassigned.add(f"{owner}.{name.value}")
-                else:
-                    reassigned.add(owner)
+                for owner in owners:
+                    if isinstance(name, ast.Constant) and isinstance(name.value, str):
+                        reassigned.add(f"{owner}.{name.value}")
+                    else:
+                        reassigned.add(owner)
+            elif (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr in ("update", "setdefault", "pop", "popitem", "clear")
+            ):
+                bases = resolve_candidates(node.func.value, current_scope)
+                first_arg = node.args[0] if node.args else None
+                const_key = (
+                    first_arg.value
+                    if node.func.attr in ("setdefault", "pop")
+                    and isinstance(first_arg, ast.Constant)
+                    and isinstance(first_arg.value, str)
+                    else None
+                )
+                apply_dict_mutation(bases, const_key)
+
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node in self._scope_origins:
+                for field, value in ast.iter_fields(node):
+                    target_scope = node if field == "body" else current_scope
+                    if isinstance(value, ast.AST):
+                        walk_scope(value, target_scope)
+                    elif isinstance(value, list):
+                        for item in value:
+                            if isinstance(item, ast.AST):
+                                walk_scope(item, target_scope)
+                return
+
+            for child in ast.iter_child_nodes(node):
+                walk_scope(child, current_scope)
+
+        walk_scope(tree, tree)
         return reassigned
+
+    def _collect_scope_origins(self, tree: ast.Module) -> None:
+        """Records per-lexical-scope import and source bindings for origin lookup."""
+        self._module_node = tree
+        self._scope_origins = {}
+        self._scope_parents = {}
+        self._scope_globals = {}
+        self._scope_nonlocals = {}
+        self._scope_aliases = {}
+
+        def visit_scope(
+            scope_node: ast.AST,
+            parent_scope: Optional[ast.AST],
+            body: List[ast.stmt],
+        ) -> None:
+            self._scope_parents[scope_node] = parent_scope
+            origins: Dict[str, List[Tuple[str, int, int, bool]]] = {}
+            globals_set: Set[str] = set()
+            nonlocals_set: Set[str] = set()
+            aliases: Dict[str, List[Tuple[ast.expr, ast.AST]]] = {}
+            direct_stmt_ids = {id(s) for s in body}
+
+            def bind(name: str, origin: str, lineno: int, col_offset: int, is_uncond: bool) -> None:
+                origins.setdefault(name, []).append((origin, lineno, col_offset, is_uncond))
+
+            def record_alias_bindings(target: ast.AST, value: ast.AST) -> None:
+                if isinstance(target, ast.Name):
+                    if isinstance(value, (ast.Name, ast.Attribute, ast.Subscript, ast.Call)):
+                        aliases.setdefault(target.id, []).append((value, scope_node))
+                    return
+                if isinstance(target, (ast.Tuple, ast.List)) and isinstance(value, (ast.Tuple, ast.List)):
+                    if (
+                        not any(isinstance(t, ast.Starred) for t in target.elts)
+                        and not any(isinstance(v, ast.Starred) for v in value.elts)
+                        and len(target.elts) == len(value.elts)
+                    ):
+                        for t_elt, v_elt in zip(target.elts, value.elts):
+                            record_alias_bindings(t_elt, v_elt)
+                        return
+                rhs_refs = [
+                    n for n in ast.walk(value)
+                    if isinstance(n, (ast.Name, ast.Attribute, ast.Subscript, ast.Call))
+                ]
+                if rhs_refs:
+                    for name in _iter_target_names(target):
+                        aliases.setdefault(name, []).extend((ref, scope_node) for ref in rhs_refs)
+
+            if isinstance(scope_node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                fn_lineno = getattr(scope_node, "lineno", 0)
+                for param in _extract_parameters(scope_node.args)["parameters"]:
+                    bind(param, _SOURCE_BINDING, fn_lineno, 0, True)
+
+            child_parent = parent_scope if isinstance(scope_node, ast.ClassDef) else scope_node
+            for node in iter_binding_nodes(body, eager_annotations=self.eager_annotations):
+                is_direct = id(node) in direct_stmt_ids
+                n_line = getattr(node, "lineno", 0)
+                n_col = getattr(node, "col_offset", 0)
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        if alias.asname:
+                            bind(alias.asname, alias.name, n_line, n_col, is_direct)
+                        else:
+                            top = alias.name.split(".")[0]
+                            bind(top, top, n_line, n_col, is_direct)
+                elif isinstance(node, ast.ImportFrom):
+                    module = node.module if node.level == 0 and node.module else _SOURCE_BINDING
+                    for alias in node.names:
+                        if alias.name == "*":
+                            continue
+                        origin = (
+                            f"{module}.{alias.name}"
+                            if module != _SOURCE_BINDING
+                            else _SOURCE_BINDING
+                        )
+                        bind(alias.asname or alias.name, origin, n_line, n_col, is_direct)
+                elif isinstance(node, ast.Global):
+                    globals_set.update(node.names)
+                elif isinstance(node, ast.Nonlocal):
+                    nonlocals_set.update(node.names)
+                elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    bind(node.name, _SOURCE_BINDING, n_line, n_col, is_direct)
+                    visit_scope(node, child_parent, node.body)
+                elif (
+                    isinstance(scope_node, (ast.Module, ast.ClassDef))
+                    and isinstance(node, ast.AnnAssign)
+                    and node.value is None
+                ):
+                    continue
+                else:
+                    if isinstance(node, ast.Assign):
+                        for target in node.targets:
+                            record_alias_bindings(target, node.value)
+                    elif (
+                        isinstance(node, (ast.AnnAssign, ast.NamedExpr))
+                        and node.value is not None
+                    ):
+                        record_alias_bindings(node.target, node.value)
+                    for name in bound_names(node):
+                        bind(name, _SOURCE_BINDING, n_line, n_col, is_direct)
+
+            self._scope_origins[scope_node] = origins
+            self._scope_globals[scope_node] = globals_set
+            self._scope_nonlocals[scope_node] = nonlocals_set
+            self._scope_aliases[scope_node] = aliases
+
+        visit_scope(tree, None, tree.body)
+
+        # Propagate global/nonlocal rebindings to their target scope. Because
+        # function bodies may execute conditionally or repeatedly, any binding
+        # via global/nonlocal conservatively taints the target with _SOURCE_BINDING.
+        module_origins = self._scope_origins[tree]
+        module_aliases = self._scope_aliases[tree]
+        for scope_node, origins in self._scope_origins.items():
+            if scope_node is tree:
+                continue
+            scope_aliases = self._scope_aliases.get(scope_node, {})
+            for name in self._scope_globals.get(scope_node, ()):
+                if name in origins:
+                    target_entries = module_origins.setdefault(name, [])
+                    target_entries.append((_SOURCE_BINDING, 0, 0, False))
+                    for origin, _, _, _ in origins[name]:
+                        if origin != _SOURCE_BINDING:
+                            target_entries.append((origin, 0, 0, False))
+                if name in scope_aliases:
+                    module_aliases.setdefault(name, []).extend(scope_aliases[name])
+            for name in self._scope_nonlocals.get(scope_node, ()):
+                if name not in origins and name not in scope_aliases:
+                    continue
+                target = self._scope_parents.get(scope_node)
+                while target is not None and target is not tree:
+                    target_origins = self._scope_origins.get(target, {})
+                    if (
+                        name in target_origins
+                        and name not in self._scope_nonlocals.get(target, ())
+                        and name not in self._scope_globals.get(target, ())
+                    ):
+                        target_origins[name].append((_SOURCE_BINDING, 0, 0, False))
+                        for origin, _, _, _ in origins.get(name, ()):
+                            if origin != _SOURCE_BINDING:
+                                target_origins[name].append((origin, 0, 0, False))
+                        if name in scope_aliases:
+                            self._scope_aliases[target].setdefault(name, []).extend(scope_aliases[name])
+                        break
+                    target = self._scope_parents.get(target)
+
+    def _resolve_raw_in_scope(
+        self,
+        expr: ast.AST,
+        scope_node: ast.AST,
+        ref_pos: Optional[Tuple[int, int]] = None,
+    ) -> Optional[str]:
+        if isinstance(expr, ast.Name):
+            name = expr.id
+            use_pos = ref_pos
+            if use_pos is None and hasattr(expr, "lineno"):
+                use_pos = (expr.lineno, getattr(expr, "col_offset", 0))
+            cur: Optional[ast.AST] = scope_node
+            while cur is not None:
+                if cur is not self._module_node and name in self._scope_globals.get(cur, ()):
+                    cur = self._module_node
+                    continue
+                if name in self._scope_nonlocals.get(cur, ()):
+                    cur = self._scope_parents.get(cur)
+                    continue
+                entries = self._scope_origins.get(cur, {}).get(name)
+                if entries:
+                    if cur is self._module_node and self._has_dynamic_globals_mutation:
+                        return None
+                    distinct = {origin for origin, _, _, _ in entries}
+                    if len(distinct) != 1 or _SOURCE_BINDING in distinct:
+                        return None
+                    origin = next(iter(distinct))
+                    if any(
+                        is_uncond and (use_pos is None or (line, col) < use_pos)
+                        for _, line, col, is_uncond in entries
+                    ):
+                        return origin
+                    return None
+                cur = self._scope_parents.get(cur)
+            if self._has_dynamic_globals_mutation:
+                return None
+            return f"builtins.{name}" if name in _BUILTIN_ORIGINS else None
+        if isinstance(expr, ast.Attribute) and isinstance(expr.value, (ast.Name, ast.Attribute)):
+            base = self._resolve_raw_in_scope(expr.value, scope_node, ref_pos=ref_pos)
+            return f"{base}.{expr.attr}" if base and not base.startswith("builtins.") else None
+        return None
 
     def _resolve_raw(self, expr: ast.AST) -> Optional[str]:
         if isinstance(expr, ast.Name):
+            if self._has_dynamic_globals_mutation:
+                return None
             origins = self.name_origins.get(expr.id, set())
             if not origins:
                 return f"builtins.{expr.id}" if expr.id in _BUILTIN_ORIGINS else None
@@ -839,7 +1235,9 @@ class FunctionIndex:
     def _is_reassigned(self, origin: str) -> bool:
         return any(origin == r or origin.startswith(r + ".") for r in self.reassigned_origins)
 
-    def resolve_origin(self, expr: ast.AST) -> Optional[str]:
+    def resolve_origin(
+        self, expr: ast.AST, scope_node: Optional[ast.AST] = None
+    ) -> Optional[str]:
         """Fully qualified origin of a name or ``module.attr`` expression.
 
         Returns e.g. ``"dataclasses.dataclass"`` for ``dataclass`` imported
@@ -849,10 +1247,18 @@ class FunctionIndex:
         analysed source, bound in more than one way, or not bound at all, or
         when the source reassigns that origin (or an enclosing module
         attribute), e.g. ``dataclasses.dataclass = custom``.
+
+        When ``scope_node`` is supplied, name lookup follows lexical scope
+        rules so local imports/shadowing in one function do not leak into
+        unrelated scopes while module-level and ``global``/attribute
+        rebindings still apply.
         """
-        if self._has_module_wildcard_import:
+        if self._has_module_wildcard_import or self._has_dynamic_sys_modules_mutation:
             return None
-        origin = self._resolve_raw(expr)
+        if scope_node is not None and scope_node in self._scope_origins:
+            origin = self._resolve_raw_in_scope(expr, scope_node)
+        else:
+            origin = self._resolve_raw(expr)
         if origin is None or self._is_reassigned(origin):
             return None
         return origin
