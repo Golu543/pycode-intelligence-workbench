@@ -1,5 +1,5 @@
 from typing import Dict, Any, List, Optional, Tuple, Callable, Set
-from collections import defaultdict, deque
+from collections import Counter, defaultdict, deque
 from datetime import datetime
 import re
 
@@ -524,10 +524,19 @@ class ComparisonService:
 
         base_p = base_snap.get("detected_patterns") or base_record.detected_patterns or []
         target_p = target_snap.get("detected_patterns") or target_record.detected_patterns or []
+        base_counts = Counter(base_p)
+        target_counts = Counter(target_p)
 
-        patterns_added = [p for p in target_p if p not in base_p]
-        patterns_removed = [p for p in base_p if p not in target_p]
-        patterns_retained = [p for p in target_p if p in base_p]
+        patterns_added = []
+        patterns_removed = []
+        patterns_retained = []
+
+        for pattern in dict.fromkeys(base_p + target_p):
+            base_count = base_counts[pattern]
+            target_count = target_counts[pattern]
+            patterns_added.extend([pattern] * max(0, target_count - base_count))
+            patterns_removed.extend([pattern] * max(0, base_count - target_count))
+            patterns_retained.extend([pattern] * min(base_count, target_count))
         return patterns_added, patterns_removed, patterns_retained
 
     @staticmethod

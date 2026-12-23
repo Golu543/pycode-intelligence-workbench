@@ -690,3 +690,19 @@ def test_canonical_scope_matching_ambiguous_duplicate_scopes_remain_unavailable(
     for s in proc_diffs:
         assert s.status == "UNAVAILABLE"
         assert s.cyclomatic_complexity.status == "UNAVAILABLE"
+
+def test_compare_patterns_tracks_duplicate_occurrences():
+    base_patterns = ["Nested loop", "Nested loop"]
+    target_patterns = ["Nested loop"]
+
+    added, removed, retained = ComparisonService._compare_patterns(
+        None,
+        None,
+        {"detected_patterns": base_patterns},
+        {"detected_patterns": target_patterns},
+        schema_compatible=True,
+    )
+
+    assert added == []
+    assert removed == ["Nested loop"]
+    assert retained == ["Nested loop"]
