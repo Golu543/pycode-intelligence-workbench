@@ -2241,6 +2241,17 @@ class FunctionIndex:
         # Case 2: Method call: self.method(...), cls.method(...), or canonical super().method(...)
         elif isinstance(call_node.func, ast.Attribute):
             attr_name = call_node.func.attr
+            # Instance attribute writes can replace a method even when the
+            # receiver's annotated class and MRO are known.
+            module_node = self.module_func.node if self.module_func else None
+            if module_node is not None and any(
+                isinstance(node, ast.Attribute)
+                and node.attr == attr_name
+                and isinstance(node.ctx, (ast.Store, ast.Del))
+                for node in ast.walk(module_node)
+            ):
+                return None, f"dynamic_dispatch:{attr_name}"
+
             receiver_class = self._receiver_class_for_call(caller, call_node.func.value)
             if receiver_class is not None:
                 target = self._resolve_method_in_mro(receiver_class, attr_name)
