@@ -4814,6 +4814,17 @@ class CostComposer:
         if site.is_resolved and site.callee_id:
             callee_info = self.index.functions.get(site.callee_id)
 
+            # Source-defined string-named methods must never inherit the
+            # built-in string cost model. Keep their cost explicitly unresolved
+            # when receiver-specific semantics are not established.
+            if (
+                site.call_node is not None
+                and isinstance(site.call_node.func, ast.Attribute)
+                and site.callee_name in STRING_METHODS
+            ):
+                reason = f"Cost of custom method '{site.callee_name}' requires receiver-specific evidence"
+                return ComplexityClass.unknown(reason), False, reason
+
             if callee_info and callee_info.is_generator:
                 if site.generator_consumption == "one":
                     if self._has_constant_first_generator_step(callee_info):
@@ -4888,6 +4899,10 @@ class CostComposer:
                             and not loop.orelse
                         ):
                             resolved_cost = ComplexityClass.constant()
+
+                if not callee_cost.cost_model_complete or resolved_cost.category == "unknown":
+                    reason = f"Cost of resolved user function '{site.callee_name}' cannot be bounded statically"
+                    return ComplexityClass.unknown(reason), False, reason
 
                 description = (f"Full delegated iteration of generator '{site.callee_name}'"
                                if site.delegation is not None else f"Resolved to user function '{site.callee_name}'")
