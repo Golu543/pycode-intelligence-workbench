@@ -18,12 +18,7 @@ from app.analyzers.property_resolution import (
 
 from app.analyzers.generator_delegation import Delegation, DelegationResolver
 
-BUILTIN_CONTAINER_METHODS: Set[str] = {
-    "append", "extend", "pop", "insert", "remove", "clear",
-    "index", "count", "sort", "reverse", "copy",
-    "get", "keys", "values", "items", "update",
-    "add", "discard"
-}
+from app.analyzers.container_receivers import BUILTIN_CONTAINER_METHODS, ContainerReceivers, Receiver
 
 
 class CallSite:
@@ -49,6 +44,7 @@ class CallSite:
         is_builtin: bool = False,
         is_in_async_loop: bool = False,
         generator_consumption: str = "deferred",
+        container_receiver: Optional[Receiver] = None,
         delegation: Optional[Delegation] = None,
     ):
         self.caller_id = caller_id
@@ -69,6 +65,7 @@ class CallSite:
         self.generator_consumption = generator_consumption
         self.delegation = delegation
         self.is_builtin = is_builtin
+        self.container_receiver = container_receiver
         self.is_in_async_loop = is_in_async_loop
 
     def to_dict(self) -> Dict[str, Any]:
@@ -119,6 +116,7 @@ class CallGraph:
 
     def __init__(self, function_index: FunctionIndex):
         self.index = function_index
+        self.container_receivers = ContainerReceivers(function_index)
         self.delegation_resolver = DelegationResolver(function_index)
         self.call_sites: List[CallSite] = []
         self.adj_list: Dict[str, Set[str]] = {fid: set() for fid in self.index.functions}
@@ -574,14 +572,33 @@ class CallGraph:
                 consumption = self._generator_consumption(node)
                 is_super_call = self.outer.index.is_canonical_builtin_super_call(caller_id, node)
 
+                receiver = None
+                # Preserve already resolved source targets (including super).
+                # Lambda/class/comprehension-local bindings are not represented
+                # by the caller's lexical function id.
+                if (callee_info is None and not is_super_call
+                        and isinstance(node.func, ast.Attribute)
+                        and callee_name in BUILTIN_CONTAINER_METHODS
+                        and not class_depth[0]
+                        and not any(isinstance(p, (ast.Lambda, ast.ListComp, ast.SetComp,
+                                                   ast.DictComp, ast.GeneratorExp))
+                                    for p in parent_stack[:-1])):
+                    receiver, target = self.outer.container_receivers.method(caller_id, node)
+                    if target is not None:
+                        callee_info, unresolved_reason = target, None
+                    elif receiver is not None:
+                        unresolved_reason = f"builtin_container:{receiver.kind}.{callee_name}"
+
+                if (callee_info is None and not class_depth[0]
+                        and not any(isinstance(p, (ast.Lambda, ast.ListComp, ast.SetComp,
+                                                   ast.DictComp, ast.GeneratorExp))
+                                    for p in parent_stack[:-1])
+                        and self.outer.container_receivers.is_deque_constructor(node)):
+                    unresolved_reason = "builtin:deque_constructor"
+
                 is_builtin = bool(
                     (unresolved_reason and unresolved_reason.startswith("builtin:"))
-                    or (
-                        not is_super_call
-                        and unresolved_reason
-                        and unresolved_reason.startswith("dynamic_dispatch:")
-                        and callee_name in BUILTIN_CONTAINER_METHODS
-                    )
+                    or receiver is not None
                 )
 
                 if callee_info is not None:
@@ -629,6 +646,7 @@ class CallGraph:
                         is_consumed_generator=consumption in ("one", "full"),
                         generator_consumption=consumption,
                         is_builtin=is_builtin,
+                        container_receiver=receiver,
                         is_in_async_loop=is_in_async_loop,
                     )
                     self.outer.call_sites.append(site)

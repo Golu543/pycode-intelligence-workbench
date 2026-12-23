@@ -51,7 +51,11 @@ class ComplexityAnalyzer:
         recurrence_relations = self.recursion_analyzer.analyze(tree)
         # File-wide operation diagnostics (each scope analysed on its own) for
         # optimization suggestions; per-function costs come from CostComposer.
-        op_report = self.operation_analyzer.analyze_all_scopes(tree)
+        op_report = self.operation_analyzer.analyze_all_scopes(
+            tree, container_calls={id(site.call_node): site.container_receiver.kind
+                                   for site in call_graph.call_sites
+                                   if site.container_receiver is not None},
+        )
 
         has_recursion = len(recurrence_relations) > 0 or len(call_graph.recursion_components) > 0
         stats, structure = self.structure_analyzer.analyze(
@@ -595,7 +599,7 @@ class ComplexityAnalyzer:
             )
 
     def _generate_graph_data(self, active_complexity: str) -> TheoreticalGraphData:
-        """Generates mathematical asymptotic growth curves for comparison across all major classes."""
+        """Generate comparison curves and highlight only faithfully represented classes."""
         sample_n = [1, 2, 4, 8, 16, 32, 64]
         points: List[Dict[str, Any]] = []
 
@@ -621,24 +625,41 @@ class ComplexityAnalyzer:
                 "O(n!)": float(fact),
             })
 
-        # Match active complexity string to closest curve name for UI highlight
-        canonical_active = "O(1)"
-        if "!" in active_complexity:
-            canonical_active = "O(n!)"
-        elif "3^" in active_complexity:
-            canonical_active = "O(3^n)"
-        elif "2^" in active_complexity:
-            canonical_active = "O(2^n)"
-        elif "⁴" in active_complexity or "^4" in active_complexity or "³" in active_complexity or "^3" in active_complexity:
-            canonical_active = "O(n³)"
-        elif "²" in active_complexity or "^2" in active_complexity or "*" in active_complexity:
-            canonical_active = "O(n²)"
-        elif "log" in active_complexity and "n" in active_complexity:
-            canonical_active = "O(n log n)"
-        elif "log" in active_complexity:
-            canonical_active = "O(log n)"
-        elif "n" in active_complexity:
-            canonical_active = "O(n)"
+        canonical_active = "UNAVAILABLE"
+
+        try:
+            parsed = ComplexityClass.from_big_o(active_complexity)
+            single_n_variable = set(parsed.variables) == {"n"}
+
+            if parsed.category == "constant":
+                canonical_active = "O(1)"
+            elif parsed.category == "logarithmic":
+                if single_n_variable and parsed.log_degree == 1:
+                    canonical_active = "O(log n)"
+            elif parsed.category == "linear":
+                if single_n_variable:
+                    canonical_active = "O(n)"
+            elif parsed.category == "linearithmic":
+                if single_n_variable:
+                    canonical_active = "O(n log n)"
+            elif parsed.category == "polynomial":
+                if single_n_variable and parsed.log_degree == 0:
+                    if parsed.poly_degree == 2:
+                        canonical_active = "O(n²)"
+                    elif parsed.poly_degree == 3:
+                        canonical_active = "O(n³)"
+            elif parsed.category == "exponential":
+                if single_n_variable and parsed.poly_degree == 0:
+                    if parsed.exp_base == 2:
+                        canonical_active = "O(2^n)"
+                    elif parsed.exp_base == 3:
+                        canonical_active = "O(3^n)"
+            elif parsed.category == "factorial":
+                if single_n_variable:
+                    canonical_active = "O(n!)"
+
+        except (TypeError, ValueError, AttributeError):
+            canonical_active = "UNAVAILABLE"
 
         return TheoreticalGraphData(
             active_complexity=canonical_active,

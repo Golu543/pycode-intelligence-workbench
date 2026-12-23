@@ -3,8 +3,12 @@ import copy
 from collections import deque
 from typing import Dict, Any, List, Optional, Set, Tuple, Literal
 
-from app.analyzers.exception_types import ExceptionTypes
+from app.analyzers.exception_types import ExceptionComposition, ExceptionTypes
 from app.analyzers.generator_delegation import DelegationResolver, UNKNOWN
+
+_ASSERTION_ANCESTORS = tuple(
+    base for base in AssertionError.__mro__ if issubclass(base, BaseException)
+)
 
 CFGBlockType = Literal[
     "entry",
@@ -15,6 +19,8 @@ CFGBlockType = Literal[
     "return_block",
     "raise_block",
     "except_handler",
+    "except_group_residual",
+    "except_group_continuation",
     "finally_block",
     "yield_suspension",
     "exit",
@@ -33,7 +39,10 @@ CFGEdgeType = Literal[
     "return",
     "raise",
     "except_dispatch",
+    "except_group_match",
+    "except_group_residual",
     "finally_cleanup",
+    "with_cleanup",
     "yield_suspend",
     "yield_resume",
 ]
@@ -226,6 +235,25 @@ class _TryContext:
     def __init__(self, handlers, is_star: bool):
         self.handlers = handlers
         self.is_star = is_star
+        # except* handlers and unmatched subgroups share a deferred final
+        # exception outcome that is dispatched after all clauses complete.
+        self.outcome_blocks: List[str] = []
+        self.outcome_roots: List[ExceptionComposition] = []
+        self.outcome_uncertain: bool = False
+
+
+class _StarHandlerCapture:
+    def __init__(
+        self,
+        context: _TryContext,
+        boundary_try_depth: int,
+        lineno: Optional[int],
+        cleanup_depth: int = 0,
+    ):
+        self.context = context
+        self.boundary_try_depth = boundary_try_depth
+        self.lineno = lineno
+        self.cleanup_depth = cleanup_depth
 
 
 class _CleanupContext:
@@ -234,15 +262,35 @@ class _CleanupContext:
         loop_depth: int,
         try_depth: int = 0,
         edge_type: str = "finally_cleanup",
+        owner_try: Optional[_TryContext] = None,
+        is_known_suppress: bool = False,
+        suppressed_types: Tuple[Any, ...] = (),
+        suppression_uncertain: bool = False,
     ):
         self.loop_depth = loop_depth
         self.try_depth = try_depth
         self.edge_type = edge_type
-        # Maps (edge_type, target_id, label, target_try_depth) -> list of source block_ids
-        self.pending_transfers: Dict[Tuple[str, str, str, Optional[int]], List[str]] = {}
+        self.owner_try = owner_try
+        self.is_known_suppress = is_known_suppress
+        self.suppressed_types = suppressed_types
+        self.suppression_uncertain = suppression_uncertain
+        self.saw_arbitrary_exception = False
+        self.saw_uncertain_suppression = False
+        # Maps (edge_type, target_id, label, target_try_depth, may_suppress_ids) -> list of source block_ids
+        self.pending_transfers: Dict[
+            Tuple[str, str, str, Optional[int], Tuple[int, ...]], List[str]
+        ] = {}
 
-    def add_pending(self, source_block_id, edge_type, target_id, label, target_try_depth) -> None:
-        key = (edge_type, target_id, label, target_try_depth)
+    def add_pending(
+        self,
+        source_block_id: str,
+        edge_type: str,
+        target_id: str,
+        label: str,
+        target_try_depth: Optional[int],
+        may_suppress_ids: Tuple[int, ...] = (),
+    ) -> None:
+        key = (edge_type, target_id, label, target_try_depth, may_suppress_ids)
         sources = self.pending_transfers.setdefault(key, [])
         if source_block_id not in sources:
             sources.append(source_block_id)
@@ -281,12 +329,15 @@ class CFGBuilder:
         self.loop_stack: List[_LoopContext] = []
         self.try_stack: List[_TryContext] = []
         self.cleanup_stack: List[_CleanupContext] = []
+        self.star_capture_stack: List[_StarHandlerCapture] = []
         self.decision_points: Dict[str, int] = {}
         self.limitations: List[str] = []
         self.expr_temp_counter = 0
         self.scope_names: Set[str] = set()
         self.exception_types = None
         self.exception_scope = None
+        self.function_index = None
+        self.scope_node = None
         self.delegation_resolver: Optional[DelegationResolver] = None
 
     def _collect_scope_names(self, body: List[ast.stmt]) -> Set[str]:
@@ -571,6 +622,10 @@ class CFGBuilder:
     def build_from_body(self, body: List[ast.stmt]) -> ControlFlowGraph:
         """Builds the CFG for the provided sequence of statements."""
         self.scope_names = self._collect_scope_names(body)
+        if self.exception_types is None:
+            synthetic_mod = ast.Module(body=body, type_ignores=[])
+            self.exception_types = ExceptionTypes(synthetic_mod)
+            self.exception_scope = self.exception_types.scopes[synthetic_mod]
         if not body:
             # Empty scope: Entry -> Exit
             self._add_edge(self.entry_id, self.exit_id, edge_type="fallthrough")
@@ -1210,10 +1265,54 @@ class CFGBuilder:
         label: str,
         is_loop_transfer: bool = False,
         target_try_depth: Optional[int] = None,
+        may_suppress_ids: Tuple[int, ...] = (),
     ) -> None:
+        capture = self.star_capture_stack[-1] if self.star_capture_stack else None
+        if capture is not None and target_id in capture.context.outcome_blocks:
+            # Handler exceptions go to their deferred outcome before the try's
+            # surrounding finally blocks. Cleanups inside the handler still run.
+            top = self.cleanup_stack[-1] if self.cleanup_stack else None
+            if top is not None and top.edge_type == "with_cleanup":
+                top.add_pending(
+                    curr.block_id,
+                    edge_type,
+                    target_id,
+                    label,
+                    target_try_depth,
+                    may_suppress_ids=may_suppress_ids,
+                )
+                return
+            if top is not None and top.owner_try is not None:
+                owner_depth = next(
+                    (
+                        depth
+                        for depth, candidate in enumerate(self.try_stack, start=1)
+                        if candidate is top.owner_try
+                    ),
+                    None,
+                )
+                if owner_depth is not None and owner_depth > capture.boundary_try_depth:
+                    top.add_pending(
+                        curr.block_id,
+                        edge_type,
+                        target_id,
+                        label,
+                        target_try_depth,
+                        may_suppress_ids=may_suppress_ids,
+                    )
+                    return
+            self._add_edge(curr.block_id, target_id, edge_type=edge_type, label=label)
+            return
         ctx = self._active_cleanup_for_transfer(is_loop_transfer, target_try_depth=target_try_depth)
         if ctx is not None:
-            ctx.add_pending(curr.block_id, edge_type, target_id, label, target_try_depth)
+            ctx.add_pending(
+                curr.block_id,
+                edge_type,
+                target_id,
+                label,
+                target_try_depth,
+                may_suppress_ids=may_suppress_ids,
+            )
         else:
             self._add_edge(curr.block_id, target_id, edge_type=edge_type, label=label)
 
@@ -1223,8 +1322,30 @@ class CFGBuilder:
         block_type: str,
         label_prefix: str,
         body_stmts: Optional[List[ast.stmt]] = None,
+        normal_cleanup_id: Optional[str] = None,
     ) -> None:
-        for (edge_type, target_id, label, target_try_depth), source_ids in cleanup_ctx.pending_transfers.items():
+        suppress_target_id = f"__with_suppress_{id(cleanup_ctx)}__"
+        for (edge_type, target_id, label, target_try_depth, may_suppress_ids), source_ids in cleanup_ctx.pending_transfers.items():
+            if edge_type == "with_suppress" and target_id == suppress_target_id and normal_cleanup_id is not None:
+                abrupt_cleanup = self._create_block(
+                    block_type=block_type,
+                    label=f"{label_prefix} (suppressed)",
+                )
+                for src_id in source_ids:
+                    self._add_edge(
+                        src_id,
+                        abrupt_cleanup.block_id,
+                        edge_type=cleanup_ctx.edge_type,
+                        label="suppressed -> cleanup",
+                    )
+                self._add_edge(
+                    abrupt_cleanup.block_id,
+                    normal_cleanup_id,
+                    edge_type="fallthrough",
+                    label="suppressed",
+                )
+                continue
+
             abrupt_cleanup = self._create_block(
                 block_type=block_type,
                 label=f"{label_prefix} ({label})",
@@ -1242,6 +1363,9 @@ class CFGBuilder:
                 else abrupt_cleanup
             )
             if fin_final and not fin_final.is_unreachable and fin_final.terminator_type == "fallthrough":
+                remaining_may_suppress = tuple(
+                    cid for cid in may_suppress_ids if cid != id(cleanup_ctx)
+                )
                 self._route_abrupt_transfer(
                     fin_final,
                     edge_type=edge_type,
@@ -1249,7 +1373,15 @@ class CFGBuilder:
                     label=label,
                     is_loop_transfer=(edge_type in ("break", "continue")),
                     target_try_depth=target_try_depth,
+                    may_suppress_ids=remaining_may_suppress,
                 )
+                if id(cleanup_ctx) in may_suppress_ids and normal_cleanup_id is not None:
+                    self._add_edge(
+                        fin_final.block_id,
+                        normal_cleanup_id,
+                        edge_type="fallthrough",
+                        label="suppressed (candidate)",
+                    )
 
     def _handle_delegation(self, node: ast.YieldFrom, curr: BasicBlock) -> BasicBlock:
         """Summarize repeated delegate advancements, not a single yield."""
@@ -1325,44 +1457,492 @@ class CFGBuilder:
             return None
         return any(candidate[0][0] in ancestors for candidate in candidates)
 
-    def _handle_raise(self, stmt: ast.Raise, curr: BasicBlock) -> BasicBlock:
-        self._inspect_statement_expressions(stmt)
-        if self.try_stack and curr.statements:
-            # Keep candidate edges for earlier operations separate from
-            # the explicit raise's outgoing edges.
-            raise_block = self._create_block(block_type="raise_block", label="Raise", lineno=stmt.lineno)
-            self._add_edge(curr.block_id, raise_block.block_id, edge_type="fallthrough")
-            curr = raise_block
-        curr.add_statement(stmt)
-        curr.terminator_type = "raise"
-        ancestors = self._raised_type(stmt)
-        uncertain = ancestors is None
+    @classmethod
+    def _composition_unknown(cls, node: ExceptionComposition) -> bool:
+        if node.unknown_children:
+            return True
+        if node.children is None:
+            return False
+        return any(cls._composition_unknown(child) for child in node.children)
+
+    @staticmethod
+    def _composition_matches(handler_ids, node: ExceptionComposition) -> bool:
+        if any(identity in node.ancestors for identity in handler_ids):
+            return True
+        if node.children:
+            return any(CFGBuilder._composition_matches(handler_ids, child) for child in node.children)
+        return False
+
+    @classmethod
+    def _consume_composition(cls, handler_ids, node: ExceptionComposition):
+        """Return (matched, residual) for one except* clause on one member."""
+        if any(identity in node.ancestors for identity in handler_ids):
+            return True, None
+        if not node.children:
+            return False, node
+        matched_any = False
+        residual_children = []
+        for child in node.children:
+            matched, residual = cls._consume_composition(handler_ids, child)
+            matched_any = matched_any or matched
+            if residual is not None:
+                residual_children.append(residual)
+        if not matched_any:
+            return False, node
+        if not residual_children:
+            return True, None
+        return True, ExceptionComposition(
+            node.ancestors,
+            tuple(residual_children),
+            unknown_children=node.unknown_children,
+        )
+
+    def _ensure_star_outcome_blocks(self, context: _TryContext, lineno: Optional[int]) -> List[str]:
+        if not context.outcome_blocks:
+            outcome = self._create_block(
+                block_type="except_group_residual",
+                label="except* handler outcome",
+                lineno=lineno,
+            )
+            context.outcome_blocks.append(outcome.block_id)
+        return list(context.outcome_blocks)
+
+    def _route_to_capture_outcome(
+        self,
+        capture: _StarHandlerCapture,
+        block: BasicBlock,
+        roots: Optional[List[ExceptionComposition]],
+        uncertain: bool,
+        lineno: Optional[int],
+        may_suppress_ids: Tuple[int, ...] = (),
+    ) -> None:
+        context = capture.context
+        if uncertain:
+            context.outcome_uncertain = True
+        for root in roots or []:
+            if root not in context.outcome_roots:
+                if context.outcome_roots:
+                    context.outcome_uncertain = True
+                    self._add_limitation(
+                        "Multiple handler-raised or residual exceptions may combine in an ExceptionGroup"
+                    )
+                context.outcome_roots.append(root)
+        for target_id in self._ensure_star_outcome_blocks(context, lineno):
+            self._route_abrupt_transfer(
+                block,
+                "except_group_residual",
+                target_id,
+                "except_group_residual (handler outcome)",
+                may_suppress_ids=may_suppress_ids,
+            )
+        self._add_limitation(
+            "Exceptions raised in except* handlers are combined with the final exception-group outcome"
+        )
+
+    def _resolve_with_item_suppression(
+        self, item: ast.withitem, is_async: bool
+    ) -> Tuple[bool, Tuple[Any, ...], bool, bool]:
+        """Resolve whether a ``with`` item is a verified ``contextlib.suppress(...)`` call.
+
+        Returns ``(is_known_suppress, suppressed_types, suppression_uncertain, clean_args)``.
+        """
+        from app.analyzers.function_index import TRUSTED_CONTEXT_MANAGERS
+
+        if is_async or self.function_index is None:
+            return False, (), False, False
+        expr = item.context_expr
+        if not isinstance(expr, ast.Call):
+            return False, (), False, False
+        origin = self.function_index.resolve_origin(expr.func, self.scope_node)
+        if origin not in TRUSTED_CONTEXT_MANAGERS:
+            return False, (), False, False
+
+        if expr.keywords or any(isinstance(arg, ast.Starred) for arg in expr.args):
+            return True, (), True, False
+
+        if self.exception_types is None:
+            return True, (), True, False
+
+        suppressed: List[Any] = []
+
+        def _collect_exception_arg(arg_expr: ast.expr) -> bool:
+            if isinstance(arg_expr, ast.Tuple):
+                return all(_collect_exception_arg(elt) for elt in arg_expr.elts)
+            resolved = self.exception_types.resolve(
+                arg_expr, self.exception_scope, getattr(arg_expr, "lineno", expr.lineno)
+            )
+            if resolved is None:
+                return False
+            suppressed.append(resolved[0][0])
+            return True
+
+        all_resolved = all(_collect_exception_arg(arg) for arg in expr.args)
+        if not all_resolved:
+            return True, tuple(suppressed), True, False
+        return True, tuple(suppressed), False, True
+
+    @staticmethod
+    def _match_suppressed_types(
+        ancestors: Optional[Tuple[Any, ...]],
+        cleanup_ctx: _CleanupContext,
+    ) -> Optional[bool]:
+        if cleanup_ctx.suppression_uncertain:
+            return None
+        if not cleanup_ctx.suppressed_types:
+            return False
+        if ancestors is None:
+            return None
+        return any(exc_type in ancestors for exc_type in cleanup_ctx.suppressed_types)
+
+    def _match_suppression_roots(
+        self,
+        residual_roots: Optional[List[ExceptionComposition]],
+        cleanup_ctx: _CleanupContext,
+    ) -> Optional[bool]:
+        if cleanup_ctx.suppression_uncertain:
+            return None
+        if not cleanup_ctx.suppressed_types:
+            return False
+        if residual_roots is None:
+            return None
+        if any(root.is_group for root in residual_roots):
+            # suppress() tests the wrapper exception type. Keep candidate
+            # suppression paths conservative for exception-group compositions.
+            return None
+        if len(residual_roots) == 1:
+            return self._match_suppressed_types(residual_roots[0].ancestors, cleanup_ctx)
+        matches = [
+            any(
+                exc_type in root.ancestors
+                for exc_type in cleanup_ctx.suppressed_types
+            )
+            for root in residual_roots
+        ]
+        if all(matches):
+            return True
+        if not any(matches):
+            return False
+        return None
+
+    def _dispatch_exception(
+        self,
+        transfer_source: BasicBlock,
+        residual_roots: Optional[List[ExceptionComposition]],
+        uncertain: bool,
+        max_depth: int,
+        boundary_depth: int,
+        cleanup_floor: int = 0,
+    ) -> Tuple[str, BasicBlock, Tuple[int, ...]]:
+        """Route an exception through try and context-manager cleanup contexts.
+
+        Returns ``(status, source, may_suppress_ids)`` where status is
+        ``handled``, ``deferred`` (stored on an ``except*`` final-outcome
+        block), or ``unhandled``.
+        """
         if uncertain:
             self._add_limitation("Explicit exception type or handler order could not be resolved statically")
 
-        for depth in range(len(self.try_stack), 0, -1):
+        cleanup_idx = len(self.cleanup_stack) - 1
+        may_suppress_ids: List[int] = []
+        saw_arbitrary_cm = False
+        has_group_roots = bool(
+            residual_roots and any(root.is_group for root in residual_roots)
+        )
+
+        def _unwind_cleanups_until(min_try_depth: int) -> Optional[_CleanupContext]:
+            nonlocal cleanup_idx, uncertain, saw_arbitrary_cm
+            while (
+                cleanup_idx >= cleanup_floor
+                and self.cleanup_stack[cleanup_idx].try_depth >= min_try_depth
+            ):
+                c_ctx = self.cleanup_stack[cleanup_idx]
+                cleanup_idx -= 1
+                if c_ctx.edge_type != "with_cleanup":
+                    continue
+                if not c_ctx.is_known_suppress:
+                    c_ctx.saw_arbitrary_exception = True
+                    saw_arbitrary_cm = True
+                    continue
+                if saw_arbitrary_cm and (c_ctx.suppression_uncertain or c_ctx.suppressed_types):
+                    # An inner unknown context manager's __exit__/__aexit__ may
+                    # replace the raised exception before this outer suppress runs.
+                    sup_match = None
+                elif (
+                    has_group_roots
+                    and not c_ctx.suppression_uncertain
+                    and not c_ctx.suppressed_types
+                ):
+                    # Exception-group compositions and context-manager
+                    # suppression remain conservative even for suppress().
+                    c_ctx.saw_uncertain_suppression = True
+                    sup_match = False
+                else:
+                    sup_match = self._match_suppression_roots(residual_roots, c_ctx)
+                if sup_match is True:
+                    return c_ctx
+                if sup_match is None:
+                    c_ctx.saw_uncertain_suppression = True
+                    may_suppress_ids.append(id(c_ctx))
+                    uncertain = True
+            return None
+
+        for depth in range(max_depth, boundary_depth, -1):
+            suppress_ctx = _unwind_cleanups_until(depth)
+            if suppress_ctx is not None:
+                self._route_abrupt_transfer(
+                    transfer_source,
+                    "with_suppress",
+                    f"__with_suppress_{id(suppress_ctx)}__",
+                    "raise",
+                    target_try_depth=suppress_ctx.try_depth,
+                    may_suppress_ids=tuple(may_suppress_ids),
+                )
+                return "handled", transfer_source, tuple(may_suppress_ids)
+
             context = self.try_stack[depth - 1]
+            if context.is_star:
+                statuses = []
+                for handler, target in context.handlers:
+                    if self.exception_types is not None:
+                        resolved, ids, invalid = self.exception_types.resolve_except_star_handler_types(
+                            handler, self.exception_scope
+                        )
+                    else:
+                        resolved, ids, invalid = False, None, False
+                    statuses.append((handler, target, resolved, ids, invalid))
+                first_invalid = next(
+                    (
+                        index
+                        for index, (_h, _t, resolved, _ids, invalid) in enumerate(statuses)
+                        if resolved and invalid
+                    ),
+                    None,
+                )
+                active_statuses = statuses[:first_invalid] if first_invalid is not None else statuses
+                if first_invalid is not None:
+                    self._add_limitation(
+                        "except* handlers cannot catch exception-group classes; invalid handler types raise TypeError"
+                    )
+                    uncertain = True
+                unresolved = any(
+                    not resolved for _h, _t, resolved, _ids, _inv in active_statuses
+                )
+                if uncertain or residual_roots is None or unresolved:
+                    uncertain = True
+                    self._add_limitation(
+                        "Exception-group subgroup composition or handler matching could not be resolved statically"
+                    )
+                    for _handler, target, _resolved, _ids, _invalid in active_statuses:
+                        self._route_abrupt_transfer(
+                            transfer_source,
+                            "except_group_match",
+                            target,
+                            "except_group_match (candidate)",
+                            target_try_depth=depth,
+                            may_suppress_ids=tuple(may_suppress_ids),
+                        )
+                    residual_block = self._create_block(
+                        block_type="except_group_residual",
+                        label="except* residual (candidate)",
+                        lineno=transfer_source.lineno,
+                    )
+                    self._route_abrupt_transfer(
+                        transfer_source,
+                        "except_group_residual",
+                        residual_block.block_id,
+                        "except_group_residual (candidate)",
+                        target_try_depth=depth,
+                        may_suppress_ids=tuple(may_suppress_ids),
+                    )
+                    context.outcome_blocks.append(residual_block.block_id)
+                    context.outcome_uncertain = True
+                    return "deferred", residual_block, tuple(may_suppress_ids)
+
+                residual = list(residual_roots)
+                matched_any = False
+                for _handler, target, _resolved, ids, _invalid in active_statuses:
+                    if ids is None:
+                        if residual:
+                            matched_any = True
+                            residual = []
+                            self._route_abrupt_transfer(
+                                transfer_source,
+                                "except_group_match",
+                                target,
+                                "except_group_match (matched)",
+                                target_try_depth=depth,
+                                may_suppress_ids=tuple(may_suppress_ids),
+                            )
+                        continue
+                    handler_matched = False
+                    next_residual = []
+                    for root in residual:
+                        matched, remainder = self._consume_composition(ids, root)
+                        handler_matched = handler_matched or matched
+                        if remainder is not None:
+                            next_residual.append(remainder)
+                    if handler_matched:
+                        matched_any = True
+                        residual = next_residual
+                        self._route_abrupt_transfer(
+                            transfer_source,
+                            "except_group_match",
+                            target,
+                            "except_group_match (matched)",
+                            target_try_depth=depth,
+                            may_suppress_ids=tuple(may_suppress_ids),
+                        )
+                if residual:
+                    residual_block = self._create_block(
+                        block_type="except_group_residual",
+                        label="except* residual",
+                        lineno=transfer_source.lineno,
+                    )
+                    self._route_abrupt_transfer(
+                        transfer_source,
+                        "except_group_residual",
+                        residual_block.block_id,
+                        "except_group_residual (residual)",
+                        target_try_depth=depth,
+                        may_suppress_ids=tuple(may_suppress_ids),
+                    )
+                    context.outcome_blocks.append(residual_block.block_id)
+                    for root in residual:
+                        if root not in context.outcome_roots:
+                            context.outcome_roots.append(root)
+                    return "deferred", residual_block, tuple(may_suppress_ids)
+                if matched_any or not residual_roots:
+                    return "handled", transfer_source, tuple(may_suppress_ids)
+                continue
+
+            if residual_roots is None:
+                handler_ancestors = None
+            else:
+                handler_ancestors = residual_roots
+
             for handler, target in context.handlers:
-                if context.is_star:
+                if handler_ancestors is None:
                     match = None
                 else:
-                    match = self._handler_matches(handler, ancestors)
+                    match = self._residual_handler_matches(handler, handler_ancestors)
                 if match is False:
                     continue
                 if match is None:
                     uncertain = True
                     self._add_limitation("Explicit exception type or handler order could not be resolved statically")
                 self._route_abrupt_transfer(
-                    curr, "except_dispatch", target,
+                    transfer_source, "except_dispatch", target,
                     "except_dispatch (candidate)" if uncertain else "except_dispatch (matched)",
                     target_try_depth=depth,
+                    may_suppress_ids=tuple(may_suppress_ids),
                 )
                 if match is True:
-                    return curr
+                    return "handled", transfer_source, tuple(may_suppress_ids)
 
-        label = "raise (unhandled)" if self.try_stack else "raise"
-        self._route_abrupt_transfer(curr, "raise", self.exit_id, label)
+        suppress_ctx = _unwind_cleanups_until(0)
+        if suppress_ctx is not None:
+            self._route_abrupt_transfer(
+                transfer_source,
+                "with_suppress",
+                f"__with_suppress_{id(suppress_ctx)}__",
+                "raise",
+                target_try_depth=suppress_ctx.try_depth,
+                may_suppress_ids=tuple(may_suppress_ids),
+            )
+            return "handled", transfer_source, tuple(may_suppress_ids)
+
+        return "unhandled", transfer_source, tuple(may_suppress_ids)
+
+    def _locate_raise_expression(self, stmt: ast.Raise, curr: BasicBlock) -> BasicBlock:
+        """Place the raise in its own block when a try context is active."""
+        self._inspect_statement_expressions(stmt)
+        if self.try_stack and curr.statements:
+            raise_block = self._create_block(block_type="raise_block", label="Raise", lineno=stmt.lineno)
+            self._add_edge(curr.block_id, raise_block.block_id, edge_type="fallthrough")
+            curr = raise_block
+        curr.add_statement(stmt)
+        curr.terminator_type = "raise"
         return curr
+
+    def _resolve_raise_composition(self, stmt: ast.Raise) -> Optional[ExceptionComposition]:
+        if self.exception_types is None or stmt.cause is not None or stmt.exc is None:
+            return None
+        return self.exception_types.resolve_composition(stmt.exc, self.exception_scope, stmt.lineno)
+
+    def _finish_exception_dispatch(
+        self,
+        source: BasicBlock,
+        residual_roots: Optional[List[ExceptionComposition]],
+        uncertain: bool,
+        lineno: Optional[int],
+        unhandled_label: str,
+    ) -> None:
+        capture = self.star_capture_stack[-1] if self.star_capture_stack else None
+        boundary_depth = capture.boundary_try_depth if capture is not None else 0
+        cleanup_floor = capture.cleanup_depth if capture is not None else 0
+        status, transfer_source, may_suppress_ids = self._dispatch_exception(
+            source,
+            residual_roots,
+            uncertain,
+            len(self.try_stack),
+            boundary_depth,
+            cleanup_floor=cleanup_floor,
+        )
+        if status in ("handled", "deferred"):
+            return
+        if capture is not None:
+            self._route_to_capture_outcome(
+                capture,
+                transfer_source,
+                residual_roots,
+                uncertain,
+                lineno,
+                may_suppress_ids=may_suppress_ids,
+            )
+            return
+        self._route_abrupt_transfer(
+            transfer_source,
+            "raise",
+            self.exit_id,
+            unhandled_label,
+            may_suppress_ids=may_suppress_ids,
+        )
+
+    def _handle_raise(self, stmt: ast.Raise, curr: BasicBlock) -> BasicBlock:
+        curr = self._locate_raise_expression(stmt, curr)
+        composition = self._resolve_raise_composition(stmt)
+        uncertain = composition is None or self._composition_unknown(composition)
+        if uncertain:
+            if composition is not None and self._composition_unknown(composition):
+                self._add_limitation(
+                    "Exception-group subgroup composition could not be resolved statically"
+                )
+            else:
+                self._add_limitation("Explicit exception type or handler order could not be resolved statically")
+        residual_roots: Optional[List[ExceptionComposition]] = (
+            [composition] if composition is not None and not self._composition_unknown(composition) else None
+        )
+        label = "raise (unhandled)" if self.try_stack else "raise"
+        self._finish_exception_dispatch(
+            curr,
+            residual_roots,
+            uncertain,
+            stmt.lineno,
+            label,
+        )
+        return curr
+
+    def _residual_handler_matches(self, handler, residual_roots: List[ExceptionComposition]):
+        if handler.type is None:
+            return True
+        if self.exception_types is None:
+            return None
+        resolved, ids = self.exception_types.resolve_handler_types(handler, self.exception_scope)
+        if not resolved or ids is None:
+            return None
+        # Ordinary except clauses match the propagated exception wrapper, not
+        # individual members inside an ExceptionGroup.
+        return any(any(identity in root.ancestors for identity in ids) for root in residual_roots)
 
     def _may_raise_implicitly(self, statements) -> bool:
         # Explicit raises have their own dispatch. A nested try can still
@@ -1378,7 +1958,18 @@ class CFGBuilder:
                     if isinstance(stmt, ast.Return):
                         return False
                     continue
-            if isinstance(stmt, ast.Try):
+            if isinstance(stmt, ast.With):
+                item_infos = [
+                    self._resolve_with_item_suppression(item, is_async=False)
+                    for item in stmt.items
+                ]
+                if item_infos and all(
+                    is_sup and clean_args for is_sup, _, _, clean_args in item_infos
+                ):
+                    if not self._may_raise_implicitly(stmt.body):
+                        continue
+            try_types = (ast.Try,) + ((ast.TryStar,) if hasattr(ast, "TryStar") else ())
+            if isinstance(stmt, try_types):
                 suites = [stmt.body, stmt.orelse, stmt.finalbody, *(h.body for h in stmt.handlers)]
                 if not self._may_raise_implicitly([item for suite in suites for item in suite]):
                     continue
@@ -1766,12 +2357,28 @@ class CFGBuilder:
         execution mode (-O), where assert statements are removed at compile time by the
         bytecode compiler, is outside the scope of this static analysis model.
         """
+        if isinstance(stmt.test, ast.IfExp):
+            if_exp = stmt.test
+            s_true = ast.Assert(test=if_exp.body, msg=stmt.msg)
+            s_false = ast.Assert(test=if_exp.orelse, msg=stmt.msg)
+            lowered = ast.If(test=if_exp.test, body=[s_true], orelse=[s_false])
+            ast.copy_location(lowered, stmt)
+            lowered._decision_kind = "if_exp"
+            return self._handle_if(lowered, curr)
+
         self._record_decision("assert", 1)
         next_block = self._create_block(block_type="basic_block", label="Assert Pass")
         raise_block = self._create_block(block_type="raise_block", label="AssertionError", lineno=stmt.lineno)
         raise_block.statements.append(stmt)
         raise_block.terminator_type = "raise"
-        self._add_edge(raise_block.block_id, self.exit_id, edge_type="raise", label="raise AssertionError")
+        unhandled_label = "raise AssertionError (unhandled)" if self.try_stack else "raise AssertionError"
+        self._finish_exception_dispatch(
+            raise_block,
+            [ExceptionComposition(_ASSERTION_ANCESTORS)],
+            False,
+            stmt.lineno,
+            unhandled_label,
+        )
 
         if isinstance(stmt.test, ast.BoolOp):
             entry_test = self._build_boolean_expr(
@@ -1787,14 +2394,6 @@ class CFGBuilder:
                 false_target_id=next_block.block_id,
             )
             self._add_edge(curr.block_id, entry_test.block_id, edge_type="fallthrough")
-        elif isinstance(stmt.test, ast.IfExp):
-            if_exp = stmt.test
-            s_true = ast.Assert(test=if_exp.body, msg=stmt.msg)
-            s_false = ast.Assert(test=if_exp.orelse, msg=stmt.msg)
-            lowered = ast.If(test=if_exp.test, body=[s_true], orelse=[s_false])
-            ast.copy_location(lowered, stmt)
-            lowered._decision_kind = "if_exp"
-            return self._handle_if(lowered, curr)
         else:
             self._inspect_statement_expressions(stmt)
             test_block = self._create_block(
@@ -1809,44 +2408,95 @@ class CFGBuilder:
 
         return next_block
 
-    def _handle_with(self, stmt: ast.stmt, curr: BasicBlock) -> BasicBlock:
-        is_async = isinstance(stmt, ast.AsyncWith)
-        prefix = "async with" if is_async else "with"
-        with_label = ast.unparse(stmt.items[0]) if hasattr(stmt, "items") and stmt.items else prefix
-        with_header = self._create_block(block_type="basic_block", label=f"{prefix} {with_label}", lineno=stmt.lineno)
-        with_header.statements.append(stmt)
-        self._add_edge(curr.block_id, with_header.block_id, edge_type="fallthrough")
-
-        cleanup_label = "AsyncWith Cleanup" if is_async else "With Cleanup"
-        cleanup_ctx = _CleanupContext(len(self.loop_stack), len(self.try_stack), edge_type="with_cleanup")
-        self.cleanup_stack.append(cleanup_ctx)
-        body_final = self._build_statements(stmt.body, current_block=with_header)
-        self.cleanup_stack.pop()
-
+    def _finalize_with_cleanup(
+        self,
+        cleanup_ctx: _CleanupContext,
+        body_final: Optional[BasicBlock],
+        cleanup_label: str,
+    ) -> BasicBlock:
         cleanup_block = self._create_block(block_type="basic_block", label=cleanup_label)
         if body_final and not body_final.is_unreachable and body_final.terminator_type == "fallthrough":
             self._add_edge(body_final.block_id, cleanup_block.block_id, edge_type="fallthrough")
-
-        if any(edge_type in ("raise", "except_dispatch") for edge_type, _, _, _ in cleanup_ctx.pending_transfers):
+        if cleanup_ctx.saw_arbitrary_exception or cleanup_ctx.saw_uncertain_suppression:
             self._add_limitation(
                 "Context-manager __exit__/__aexit__ exception suppression cannot be statically proven without execution"
             )
-
         self._emit_specialized_cleanups(
             cleanup_ctx,
             block_type="basic_block",
             label_prefix=cleanup_label,
+            normal_cleanup_id=cleanup_block.block_id,
         )
         return cleanup_block
 
+    def _handle_with(self, stmt: ast.stmt, curr: BasicBlock) -> BasicBlock:
+        is_async = isinstance(stmt, ast.AsyncWith)
+        prefix = "async with" if is_async else "with"
+        cleanup_label = "AsyncWith Cleanup" if is_async else "With Cleanup"
+        items = list(getattr(stmt, "items", []) or [])
+
+        if not items:
+            with_header = self._create_block(block_type="basic_block", label=prefix, lineno=stmt.lineno)
+            with_header.statements.append(stmt)
+            self._add_edge(curr.block_id, with_header.block_id, edge_type="fallthrough")
+            cleanup_ctx = _CleanupContext(len(self.loop_stack), len(self.try_stack), edge_type="with_cleanup")
+            self.cleanup_stack.append(cleanup_ctx)
+            body_final = self._build_statements(stmt.body, current_block=with_header)
+            self.cleanup_stack.pop()
+            return self._finalize_with_cleanup(cleanup_ctx, body_final, cleanup_label)
+
+        item_contexts: List[_CleanupContext] = []
+        entry_block = curr
+        for idx, item in enumerate(items):
+            header_lineno = stmt.lineno if idx == 0 else getattr(item.context_expr, "lineno", stmt.lineno)
+            header = self._create_block(
+                block_type="basic_block",
+                label=f"{prefix} {ast.unparse(item)}",
+                lineno=header_lineno,
+            )
+            if idx == 0:
+                header.statements.append(stmt)
+            self._add_edge(entry_block.block_id, header.block_id, edge_type="fallthrough")
+            entry_block = header
+
+            is_sup, sup_types, sup_uncertain, _ = self._resolve_with_item_suppression(item, is_async)
+            cleanup_ctx = _CleanupContext(
+                len(self.loop_stack),
+                len(self.try_stack),
+                edge_type="with_cleanup",
+                is_known_suppress=is_sup,
+                suppressed_types=sup_types,
+                suppression_uncertain=sup_uncertain,
+            )
+            self.cleanup_stack.append(cleanup_ctx)
+            item_contexts.append(cleanup_ctx)
+
+        body_final = self._build_statements(stmt.body, current_block=entry_block)
+
+        for cleanup_ctx in reversed(item_contexts):
+            self.cleanup_stack.pop()
+            body_final = self._finalize_with_cleanup(cleanup_ctx, body_final, cleanup_label)
+
+        return body_final
+
     def _handle_try(self, stmt: ast.stmt, curr: BasicBlock) -> BasicBlock:
         self._add_limitation("Exception flow does not represent all statement-level implicit exceptions")
+        is_star = not isinstance(stmt, ast.Try)
 
         try_start = self._create_block(block_type="basic_block", label="Try Body", lineno=stmt.lineno)
         self._add_edge(curr.block_id, try_start.block_id, edge_type="fallthrough")
 
         join_block = self._create_block(block_type="basic_block", label="Try Join")
         finally_block = self._create_block(block_type="finally_block", label="Finally") if stmt.finalbody else join_block
+        continuation_block = (
+            self._create_block(
+                block_type="except_group_continuation",
+                label="except* continuation",
+                lineno=getattr(stmt, "end_lineno", None),
+            )
+            if is_star
+            else None
+        )
 
         handler_blocks: List[BasicBlock] = []
         implicit_candidate = self._may_raise_implicitly(stmt.body)
@@ -1855,22 +2505,77 @@ class CFGBuilder:
             label = f"{prefix} {ast.unparse(h.type)}" if h.type is not None else prefix
             h_block = self._create_block(block_type="except_handler", label=label, lineno=h.lineno)
             handler_blocks.append(h_block)
-            if implicit_candidate:
+            if implicit_candidate and not is_star:
                 self._add_edge(try_start.block_id, h_block.block_id, edge_type="except_dispatch", label="except (implicit candidate)")
 
-        self.try_stack.append(_TryContext(
+        try_context = _TryContext(
             [(handler, block.block_id) for handler, block in zip(stmt.handlers, handler_blocks)],
-            is_star=not isinstance(stmt, ast.Try),
-        ))
+            is_star=is_star,
+        )
+        self.try_stack.append(try_context)
         cleanup_ctx = (
-            _CleanupContext(len(self.loop_stack), len(self.try_stack) - 1, edge_type="finally_cleanup")
+            _CleanupContext(
+                len(self.loop_stack),
+                len(self.try_stack) - 1,
+                edge_type="finally_cleanup",
+                owner_try=try_context,
+            )
             if stmt.finalbody
             else None
         )
         if cleanup_ctx is not None:
             self.cleanup_stack.append(cleanup_ctx)
 
+        if is_star and implicit_candidate:
+            self._add_limitation(
+                "Implicit exceptions in exception-group try bodies use candidate subgroup matching"
+            )
+            active_handlers = list(zip(stmt.handlers, handler_blocks))
+            if self.exception_types is not None:
+                first_invalid = next(
+                    (
+                        index
+                        for index, (handler, _block) in enumerate(active_handlers)
+                        if (
+                            self.exception_types.resolve_except_star_handler_types(
+                                handler, self.exception_scope
+                            )[0]
+                            and self.exception_types.resolve_except_star_handler_types(
+                                handler, self.exception_scope
+                            )[2]
+                        )
+                    ),
+                    None,
+                )
+                if first_invalid is not None:
+                    active_handlers = active_handlers[:first_invalid]
+                    try_context.outcome_uncertain = True
+                    self._add_limitation(
+                        "except* handlers cannot catch exception-group classes; invalid handler types raise TypeError"
+                    )
+            for _h, h_block in active_handlers:
+                self._add_edge(
+                    try_start.block_id,
+                    h_block.block_id,
+                    edge_type="except_group_match",
+                    label="except_group_match (implicit candidate)",
+                )
+            residual_block = self._create_block(
+                block_type="except_group_residual",
+                label="except* residual (implicit candidate)",
+                lineno=stmt.lineno,
+            )
+            self._add_edge(
+                try_start.block_id,
+                residual_block.block_id,
+                edge_type="except_group_residual",
+                label="except_group_residual (implicit candidate)",
+            )
+            try_context.outcome_blocks.append(residual_block.block_id)
+            try_context.outcome_uncertain = True
+
         try_final = self._build_statements(stmt.body, current_block=try_start)
+        # Handler/else suites are protected only by enclosing try blocks and this try's finally.
         self.try_stack.pop()
         if stmt.orelse:
             else_start = self._create_block(block_type="basic_block", label="Try Else")
@@ -1883,10 +2588,69 @@ class CFGBuilder:
             if try_final and not try_final.is_unreachable and try_final.terminator_type == "fallthrough":
                 self._add_edge(try_final.block_id, finally_block.block_id, edge_type="fallthrough")
 
+        handler_target = continuation_block if is_star else finally_block
         for h, h_block in zip(stmt.handlers, handler_blocks):
+            capture = (
+                _StarHandlerCapture(
+                    try_context,
+                    len(self.try_stack),
+                    h.lineno,
+                    len(self.cleanup_stack),
+                )
+                if is_star
+                else None
+            )
+            if capture is not None:
+                self.star_capture_stack.append(capture)
             h_final = self._build_statements(h.body, current_block=h_block)
+            if capture is not None:
+                self.star_capture_stack.pop()
             if h_final and not h_final.is_unreachable and h_final.terminator_type == "fallthrough":
-                self._add_edge(h_final.block_id, finally_block.block_id, edge_type="fallthrough")
+                self._add_edge(h_final.block_id, handler_target.block_id, edge_type="fallthrough")
+
+        if is_star and (try_context.outcome_blocks or try_context.outcome_uncertain):
+            outer_capture = self.star_capture_stack[-1] if self.star_capture_stack else None
+            outer_boundary = outer_capture.boundary_try_depth if outer_capture is not None else 0
+            outer_cleanup_floor = outer_capture.cleanup_depth if outer_capture is not None else 0
+            outcome_roots = list(try_context.outcome_roots) if try_context.outcome_roots else None
+            outcome_uncertain = try_context.outcome_uncertain
+            for outcome_id in list(try_context.outcome_blocks):
+                outcome_block = self.cfg.nodes[outcome_id]
+                status, transfer_source, may_suppress_ids = self._dispatch_exception(
+                    outcome_block,
+                    outcome_roots,
+                    outcome_uncertain,
+                    len(self.try_stack),
+                    outer_boundary,
+                    cleanup_floor=outer_cleanup_floor,
+                )
+                if status != "unhandled":
+                    continue
+                if outer_capture is not None:
+                    self._route_to_capture_outcome(
+                        outer_capture,
+                        transfer_source,
+                        outcome_roots,
+                        outcome_uncertain,
+                        stmt.lineno,
+                        may_suppress_ids=may_suppress_ids,
+                    )
+                else:
+                    label = (
+                        "raise (residual candidate)"
+                        if outcome_uncertain
+                        else "raise (residual unhandled)"
+                    )
+                    self._route_abrupt_transfer(
+                        transfer_source,
+                        "raise",
+                        self.exit_id,
+                        label,
+                        may_suppress_ids=may_suppress_ids,
+                    )
+
+        if is_star:
+            self._add_edge(continuation_block.block_id, finally_block.block_id, edge_type="fallthrough")
 
         if cleanup_ctx is not None:
             self.cleanup_stack.pop()
@@ -2057,6 +2821,8 @@ class CFGBuilder:
         )
         mod_builder.exception_types = exception_types
         mod_builder.exception_scope = exception_types.scopes[tree]
+        mod_builder.function_index = index
+        mod_builder.scope_node = tree
         cfgs["<module>"] = mod_builder.build_from_body(getattr(tree, "body", []))
 
         # 2. Procedural Scopes (functions, methods, generators, async functions)
@@ -2079,6 +2845,8 @@ class CFGBuilder:
             )
             f_builder.exception_types = exception_types
             f_builder.exception_scope = exception_types.scopes.get(f_node)
+            f_builder.function_index = index
+            f_builder.scope_node = f_node
             f_builder.delegation_resolver = delegation_resolver
             cfgs[func_id] = f_builder.build_from_body(f_body)
 
@@ -2099,6 +2867,8 @@ class CFGBuilder:
                 )
                 cb_builder.exception_types = exception_types
                 cb_builder.exception_scope = exception_types.scopes.get(node)
+                cb_builder.function_index = index
+                cb_builder.scope_node = node
                 cfgs[class_scope_id] = cb_builder.build_from_body(class_body_stmts)
 
         return cfgs

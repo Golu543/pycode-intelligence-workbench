@@ -67,11 +67,6 @@ def _process(source: str):
             index = {x: i for i, x in enumerate(data)}
             index.clear()
         """,
-        """
-        def process(data):
-            buf: list = data
-            buf.clear()
-        """,
     ],
 )
 def test_clear_on_builtin_container_is_linear(source):
@@ -136,14 +131,6 @@ def test_literal_that_can_grow_is_not_treated_as_fixed(body):
     "source",
     [
         """
-        class Box:
-            def clear(self):
-                pass
-
-        def process(box: Box):
-            box.clear()
-        """,
-        """
         def process(queue: "Queue"):
             queue.clear()
         """,
@@ -163,6 +150,12 @@ def test_clear_on_custom_typed_receiver_stays_unresolved(source):
 @pytest.mark.parametrize(
     "source",
     [
+        # Annotation does not prove a value from an untyped source.
+        """
+        def process(data):
+            buf: list = data
+            buf.clear()
+        """,
         # Unannotated parameter: could be any object with a clear() method
         """
         def process(items):

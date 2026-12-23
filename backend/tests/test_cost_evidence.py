@@ -125,7 +125,8 @@ def test_proven_list_append_and_inferred_builtin_operations_are_distinguished(
     assert membership["column"] == 12
     assert membership["operation_bound"] == "O(1)"
     assert any("classified the container as 'set'" in item for item in membership["receiver_evidence"])
-    assert any("name heuristic" in item for item in membership["assumptions"])
+    assert any("binding evidence" in item for item in membership["assumptions"])
+    assert not any("name heuristic" in item for item in membership["assumptions"])
 
     (slice_record,) = _evidence_for(inferred_data, "slice")
     assert slice_record["operation_kind"] == "builtin_operation"

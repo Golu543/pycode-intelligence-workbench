@@ -18,6 +18,35 @@ The analyzer enforces an absolute zero-execution boundary:
 
 Theoretical estimates must not be confused with hardware-dependent runtime benchmarks. Wall-clock runtimes depend on interpreter overhead, JIT compilation, caching, memory hierarchy, and operating system scheduling; static analysis derives asymptotic growth rates with respect to symbolic input sizes.
 
+### Selected standard-library sequence operations
+
+The analyzer recognizes the following documented families after a visible,
+unconditional absolute import proves the origin. Direct and qualified imports,
+including `as` aliases, are supported. Shadowed or rebound names, unproven
+sequence types, opaque imports and unsupported APIs remain unresolved.
+
+| Standard-library call | Time | Effect |
+| --- | --- | --- |
+| [`heapq`](https://docs.python.org/3/library/heapq.html) `heappush`, `heappop`, `heapreplace`, `heappushpop` | O(log n) | Updates a built-in list in place (push may grow it, pop shrinks it). |
+| `heapq.heapify` | O(n) | Reorders a list in place, unlike repeated heap pushes. |
+| [`bisect`](https://docs.python.org/3/library/bisect.html) `bisect`, `bisect_left`, `bisect_right` | O(log n) | Searches a list or tuple without mutation; a fixed literal upper bound can make the search constant. |
+| `bisect.insort`, `insort_left`, `insort_right` | O(n) | Searches and then shifts list items to insert one; bounding the search does not bound the shifting. |
+
+Here `n` is the input sequence length at the operation (its maximum over
+calls when used in a loop), not the number of items in the search key. When
+the sequence size is independent of the surrounding loop bounds, it is shown
+as `m` in the composed expression. A growing call directly inside iteration
+over the same list leaves the loop cardinality unresolved.
+
+These are upper bounds under unit-cost comparison/indexing and amortized list
+resizing; the operations require O(1) auxiliary work space, excluding input
+storage, capacity changes and eager argument evaluation. Repeated insertions
+into a named list in a bounded loop can retain one extra slot per call; the
+function's memory bound includes those slots. An accepted built-in
+type annotation is an assumption about the actual argument, not runtime type
+checking. Custom sequences and key callbacks, dynamic search bounds or starred
+argument unpacking are not modeled. Source and imports are never executed.
+
 ---
 
 ## 2. AST Parsing Boundary and Safety Limits
@@ -417,6 +446,26 @@ Unlike `sorted()`, `list.sort()` sorts the existing list in place and returns
 `None`; it does not create a replacement sorted list. The time-cost model
 therefore does not imply that the operation allocates a second result list.
 
+### 7.4 Receiver-gated container method costs
+
+Container method names alone do not establish built-in dispatch. The call
+graph records compatible list, dict, set, tuple or standard-library deque
+receivers based on literal/comprehension syntax, verified constructor origins,
+or supported annotations and consistent local bindings. Annotations and
+modeled list operations are assumptions, not runtime type checks. Conflicting
+or unproven assignments (including nested branches, context-manager targets,
+and annotated assignments with an unproven initializer) remain unresolved.
+Alias resolution is bounded and flow-insensitive; complex inner scopes,
+dynamic namespaces, conditional-only bindings, and inherited source-class
+methods without an existing proven call target stay conservative.
+
+For direct methods on established source classes, the indexed user method
+takes precedence. A compatible built-in receiver is required for the container
+cost model and associated sort/copy/insert operation hints. In particular,
+list index-based pop shifts differ from dictionary and set removal (average
+constant time under the usual hashing assumptions). The analyzer does not
+execute user code or constructors to establish a receiver.
+
 ## 8. Interprocedural Cost Composition
 
 `CostComposer` in `backend/app/analyzers/cost_composer.py` traverses the call graph in reverse topological order (callees before callers), composing function costs into caller frames:
@@ -499,6 +548,8 @@ In addition to algorithmic asymptotic analysis, the workbench integrates a compr
 | **Halstead Analyzer** | `backend/app/analyzers/halstead_analyzer.py` | AST-normalized token inventories ($\eta_1, \eta_2, N_1, N_2$), volume, difficulty, theoretical effort, and bug estimates. |
 | **Correlation Engine** | `backend/app/analyzers/correlation_engine.py` | Pearson and Spearman rank correlation across 5 metric dimensions. |
 | **Project Summary** | `backend/app/analyzers/project_summary.py` | Project-wide aggregation, procedural averages, and diagnostic segregation. |
+
+**Exception-group CFG semantics.** `try`/`except*` blocks use explicit `except_group_match` dispatch, `except_group_residual` blocks, and an `except_group_continuation` block after the handlers. Static `ExceptionGroup`/`BaseExceptionGroup` literals are split by the compatible handler types in clause order; matched subgroups dispatch to their handlers, unmatched subgroups propagate to the residual path (through outer handlers or `finally` cleanup, otherwise to exit), and successful handlers continue after all clauses. Exceptions raised inside an `except*` handler are captured into a deferred final outcome that combines with unmatched residual subgroups after all sibling clauses run, then propagates to outer handlers or exit. Handler types that name an exception-group wrapper class are invalid for `except*`, are not treated as subgroup matches, and mark the CFG `PARTIAL` with a limitation. Nested groups are matched recursively. Unknown raised exceptions, unresolved group members, and unresolved handler types keep conservative candidate edges to every handler plus a candidate residual path, and mark the CFG `PARTIAL` with a limitation. Ordinary `try`/`except` dispatch is unchanged. No user exception class is constructed or executed.
 
 ### 11.2 Execution Paths and Runtime Integration
 
