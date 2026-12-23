@@ -40,7 +40,7 @@ class StructureAnalyzer:
                 stats.while_loop_count += 1
             elif isinstance(node, ast.If):
                 stats.conditional_count += 1
-            elif isinstance(node, (ast.ListComp, ast.DictComp, ast.SetComp)):
+            elif isinstance(node, (ast.ListComp, ast.DictComp, ast.SetComp, ast.GeneratorExp)):
                 stats.comprehension_count += 1
             elif isinstance(node, ast.Import):
                 for alias in node.names:

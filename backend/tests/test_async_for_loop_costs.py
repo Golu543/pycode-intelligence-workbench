@@ -233,12 +233,18 @@ async def process(stream):
     op_analyzer = OperationAnalyzer()
     report = op_analyzer.analyze_all_scopes(tree)
 
-    assert report.has_slice_in_loop is True
+    # Neither receiver is established as a built-in container (``item``
+    # is a loop target, ``stream`` an unannotated parameter), so the
+    # slices are unresolved and do not set the built-in loop flag
+    # (issue #181).
+    assert report.has_slice_in_loop is False
+    assert len(report.unresolved_slices) == 2
     assert report.has_quadratic_insert is True
 
     # Slices: one in loop, one in else
     slices = [op for op in report.operations if op["name"] == "slice"]
     assert len(slices) == 2
+    assert all(s["cost"] == "Unknown" for s in slices)
     in_loop_slices = [s for s in slices if s["in_loop"] is True]
     out_of_loop_slices = [s for s in slices if s["in_loop"] is False]
     assert len(in_loop_slices) == 1
@@ -373,7 +379,9 @@ async def process(stream, values):
 def test_async_for_with_slicing_preserves_unknown_and_partial(analyzer: ComplexityAnalyzer):
     """Unknown async cardinality combined with slicing row[:]:
 
-    total time is Unknown, known lower bound is O(n), status is PARTIAL.
+    total time is Unknown and status is PARTIAL. ``row`` is a loop target
+    with no established built-in type, so the slice contributes no proven
+    O(n) lower bound either (issue #181); the known bound stays O(1).
     """
     code = """
 async def process(stream):
@@ -385,7 +393,8 @@ async def process(stream):
 
     assert "Unknown" in res.time_complexity
     assert res.tight_bound == "Unknown"
-    assert res.known_time_complexity == "O(n)"
+    assert res.known_time_complexity == "O(1)"
+    assert any(u["operation"] == "slice" for u in res.unresolved_costs)
     assert res.analysis_status == "PARTIAL"
     assert res.analysis_complete is False
     assert res.cost_model_complete is False
@@ -397,8 +406,8 @@ def test_async_for_with_copying_preserves_unknown_and_partial(analyzer: Complexi
     total time is Unknown, known lower bound is O(n), status is PARTIAL.
     """
     code = """
-async def process(stream):
-    async for row in stream:
+async def process(stream, row: list):
+    async for _ in stream:
         copied = row.copy()
 """
     tree = ast.parse(code)

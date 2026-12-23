@@ -1,7 +1,7 @@
 import React from "react";
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { render, screen, fireEvent, cleanup, waitFor } from "@testing-library/react";
-import type { AnalyzeResponse } from "@/types/analysis";
+import type { AnalyzeResponse, HistoryDetail } from "@/types/analysis";
 
 // Lightweight stand-ins for the editor and the heavy visual panels so the
 // test exercises only the page's state flow (analyze -> edit -> stale).
@@ -42,10 +42,17 @@ vi.mock("@/components/CodeEditor", () => ({
   ),
 }));
 vi.mock("@/components/Navbar", () => ({
-  Navbar: (props: { onOpenReport: () => void; hasResult: boolean }) => (
-    <button onClick={props.onOpenReport} disabled={!props.hasResult}>
-      Export Report
-    </button>
+  Navbar: (props: {
+    onOpenReport: () => void;
+    onOpenHistory: () => void;
+    hasResult: boolean;
+  }) => (
+    <div>
+      <button onClick={props.onOpenHistory}>Open History</button>
+      <button onClick={props.onOpenReport} disabled={!props.hasResult}>
+        Export Report
+      </button>
+    </div>
   ),
 }));
 vi.mock("@/components/ComplexityOverview", () => ({
@@ -55,7 +62,12 @@ vi.mock("@/components/ComplexityOverview", () => ({
 }));
 vi.mock("@/components/ReportModal", () => ({
   ReportModal: (props: { isOpen: boolean; code: string; result: AnalyzeResponse }) =>
-    props.isOpen ? <pre data-testid="report-code">{props.code}</pre> : null,
+    props.isOpen ? (
+      <div>
+        <pre data-testid="report-code">{props.code}</pre>
+        <pre data-testid="report-result">{JSON.stringify(props.result)}</pre>
+      </div>
+    ) : null,
 }));
 vi.mock("@/components/StatisticsGrid", () => ({ StatisticsGrid: () => null }));
 vi.mock("@/components/metrics/MetricsOverview", () => ({ MetricsOverview: () => null }));
@@ -67,7 +79,17 @@ vi.mock("@/components/ComplexityChart", () => ({ ComplexityChart: () => null }))
 vi.mock("@/components/StructureFlow", () => ({ StructureFlow: () => null }));
 vi.mock("@/components/CallGraphExplorer", () => ({ CallGraphExplorer: () => null }));
 vi.mock("@/components/ReasoningPanel", () => ({ ReasoningPanel: () => null }));
-vi.mock("@/components/HistoryDrawer", () => ({ HistoryDrawer: () => null }));
+vi.mock("@/components/HistoryDrawer", () => ({
+  HistoryDrawer: (props: {
+    isOpen: boolean;
+    onSelectSubmission: (id: string) => void;
+  }) =>
+    props.isOpen ? (
+      <button onClick={() => props.onSelectSubmission("history-1")}>
+        Restore History Record
+      </button>
+    ) : null,
+}));
 
 vi.mock("@/lib/api", () => ({
   analyzeCode: vi.fn(),
@@ -75,13 +97,14 @@ vi.mock("@/lib/api", () => ({
   getHistoryDetail: vi.fn(),
 }));
 
-import { analyzeCode, checkBackendHealth } from "@/lib/api";
+import { analyzeCode, checkBackendHealth, getHistoryDetail } from "@/lib/api";
 import { CODE_EXAMPLES } from "@/lib/examples";
 import { isAnalysisStale } from "@/components/StaleResultNotice";
 import Home from "./page";
 
 const mockedAnalyzeCode = vi.mocked(analyzeCode);
 const mockedHealth = vi.mocked(checkBackendHealth);
+const mockedHistoryDetail = vi.mocked(getHistoryDetail);
 
 function resultFor(timeComplexity: string): AnalyzeResponse {
   return {
@@ -136,6 +159,7 @@ describe("Home stale analysis results", () => {
       database: { connected: true, type: "SQLite" },
     } as Awaited<ReturnType<typeof checkBackendHealth>>);
     mockedAnalyzeCode.mockReset();
+    mockedHistoryDetail.mockReset();
   });
 
   afterEach(() => {
@@ -225,4 +249,150 @@ describe("Home stale analysis results", () => {
 
     expect(mockedAnalyzeCode).toHaveBeenLastCalledWith(ORIGINAL, undefined, true, null);
   });
+
+  it("restores modern history comparison snapshots and exports the restored result", async () => {
+    const detail = {
+      id: "history-1",
+      submission_id: "history-1",
+      title: "Modern analysis",
+      code_snippet: "print('modern')",
+      code: "print('modern')",
+      time_complexity: "O(1)",
+      space_complexity: "O(1)",
+      confidence: "HIGH",
+      created_at: "2026-12-22T00:00:00.000Z",
+      complexity_reasoning: "Persisted reasoning",
+      statistics: { function_count: 1 },
+      structure: {},
+      graph_data: {},
+      detected_patterns: [],
+      optimization_suggestions: [],
+      comparison_snapshot: {
+        schema_version: "1.0.0",
+        headline: {
+          time_complexity: "O(n log n)",
+          tight_bound: "Theta(n log n)",
+          space_complexity: "O(n)",
+          confidence: "MEDIUM",
+          analysis_status: "PARTIAL",
+          analysis_complete: false,
+          cost_model_complete: false,
+        },
+        statistics: { function_count: 4 },
+        detected_patterns: ["recursion"],
+        unresolved_costs: [{ function_name: "helper" }],
+        unresolved_calls: [{ name: "external_call" }],
+        space_breakdown: {
+          auxiliary: "O(n)",
+          recursion_stack: "O(log n)",
+          output: "O(1)",
+          total_retained: "O(n)",
+        },
+        recurrence: {
+          present: true,
+          is_solved: true,
+          branching_factor: 2,
+          total_call_sites: 2,
+          derivation_steps: [],
+        },
+        scope_metrics: [{ name: "main", time_complexity: "O(n log n)" }],
+        project_metrics: {
+          total_scopes: 1,
+          procedural_scopes: 1,
+          module_scopes: 0,
+          class_scopes: 0,
+        },
+      },
+      analysis_snapshot: {
+        schema_version: "1.0.0",
+        generated_at: "2026-12-22T00:00:00.000Z",
+        source: { included: true, code: "print('original source')" },
+        field_presence: ["time_complexity", "analysis_status"],
+        analysis: {
+          complexity_reasoning: "Restored detailed reasoning",
+          functions: [{ name: "main" }],
+          loops: [{ type: "for" }],
+          recursion: { present: true },
+          analysis_scope: "module",
+        },
+      },
+    } as unknown as HistoryDetail;
+
+    mockedHistoryDetail.mockResolvedValueOnce(detail);
+
+    render(<Home />);
+    fireEvent.click(screen.getByRole("button", { name: "Open History" }));
+    fireEvent.click(screen.getByRole("button", { name: "Restore History Record" }));
+
+    await waitFor(() =>
+      expect(screen.getByTestId("time-complexity").textContent).toBe("O(n log n)")
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Export Report" }));
+
+    const report = JSON.parse(
+      screen.getByTestId("report-result").textContent || "{}"
+    ) as AnalyzeResponse;
+
+    expect(report.analysis_status).toBe("PARTIAL");
+    expect(report.analysis_complete).toBe(false);
+    expect(report.cost_model_complete).toBe(false);
+    expect(report.analysis_scope).toBe("module");
+    expect(report.detected_patterns).toEqual(["recursion"]);
+    expect(report.unresolved_costs).toHaveLength(1);
+    expect(report.unresolved_calls).toHaveLength(1);
+    expect(report.recurrence).toBeTruthy();
+    expect(report.space_breakdown).toBeTruthy();
+    expect(report.scope_metrics).toHaveLength(1);
+    expect(report.project_metrics).toBeTruthy();
+    expect(report.functions).toHaveLength(1);
+    expect(screen.getByTestId("report-code").textContent).toBe("print('original source')");
+  });
+
+  it("uses an explicit legacy fallback when a history snapshot is missing", async () => {
+    const detail = {
+      id: "history-1",
+      submission_id: "history-1",
+      title: "Legacy analysis",
+      code_snippet: "print('legacy')",
+      code: "print('legacy')",
+      time_complexity: "O(n)",
+      space_complexity: "O(1)",
+      confidence: "HIGH",
+      created_at: "2026-12-20T00:00:00.000Z",
+      complexity_reasoning: "Legacy reasoning",
+      statistics: { function_count: 1 },
+      structure: {},
+      graph_data: {},
+      detected_patterns: [],
+      optimization_suggestions: [],
+      comparison_snapshot: null,
+      analysis_snapshot: null,
+    } as unknown as HistoryDetail;
+
+    mockedHistoryDetail.mockResolvedValueOnce(detail);
+
+    render(<Home />);
+    fireEvent.click(screen.getByRole("button", { name: "Open History" }));
+    fireEvent.click(screen.getByRole("button", { name: "Restore History Record" }));
+
+    await waitFor(() =>
+      expect(screen.getByTestId("time-complexity").textContent).toBe("O(n)")
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Export Report" }));
+
+    const report = JSON.parse(
+      screen.getByTestId("report-result").textContent || "{}"
+    ) as AnalyzeResponse;
+
+    expect(report.analysis_status).toBe("LEGACY_RECORD");
+    expect(report.analysis_scope).toBe("legacy_unknown");
+    expect(report.analysis_complete).toBeNull();
+    expect(report.functions).toEqual([]);
+    expect(report.loops).toEqual([]);
+    expect(report.recursion).toEqual({});
+    expect(screen.getByTestId("report-code").textContent).toBe("print('legacy')");
+  });
+
 });

@@ -164,42 +164,152 @@ export default function Home() {
   const handleRestoreFromHistory = async (submissionId: string) => {
     try {
       setIsLoading(true);
-      const detail = await getHistoryDetail(submissionId);
-      setCode(detail.code);
-      // Prefer the original persisted snapshot when available.
-      const persisted = detail.analysis_snapshot;
 
-      const restoredResult: AnalyzeResponse = persisted?.analysis &&
-        typeof persisted.analysis === "object"
-          ? (persisted.analysis as unknown as AnalyzeResponse)
-          : {
-              success: true,
-              time_complexity: detail.time_complexity,
-              space_complexity: detail.space_complexity,
-              confidence: detail.confidence as AnalyzeResponse["confidence"],
-              complexity_reasoning: detail.complexity_reasoning,
-              statistics: detail.statistics,
-              structure: detail.structure,
-              graph: detail.graph_data,
-              detected_patterns: detail.detected_patterns,
-              optimization_suggestions: detail.optimization_suggestions,
-              functions: [],
-              loops: [],
-              recursion: {},
-              analysis_scope: "legacy_unknown",
-              analysis_complete: null,
-              analysis_status: "LEGACY_RECORD",
-              submission_id: detail.submission_id,
-              provenance: detail.provenance ?? null,
-            };
+      const detail = await getHistoryDetail(submissionId);
+      const persisted = detail.analysis_snapshot;
+      const comparison = detail.comparison_snapshot;
+
+      const isRecord = (value: unknown): value is Record<string, unknown> =>
+        typeof value === "object" && value !== null && !Array.isArray(value);
+
+      // The backend currently persists comparison snapshot schema 1.0.0.
+      // Unknown versions must not be interpreted as if they were compatible.
+      const comparisonSupported =
+        isRecord(comparison) && comparison.schema_version === "1.0.0";
+
+      const headline =
+        comparisonSupported && isRecord(comparison.headline)
+          ? comparison.headline
+          : {};
+
+      const persistedAnalysis =
+        persisted?.analysis && isRecord(persisted.analysis)
+          ? persisted.analysis
+          : null;
+
+      const legacyResult: AnalyzeResponse = {
+        success: true,
+        time_complexity: detail.time_complexity,
+        space_complexity: detail.space_complexity,
+        confidence: detail.confidence as AnalyzeResponse["confidence"],
+        complexity_reasoning: detail.complexity_reasoning,
+        statistics: detail.statistics,
+        structure: detail.structure,
+        graph: detail.graph_data,
+        detected_patterns: detail.detected_patterns,
+        optimization_suggestions: detail.optimization_suggestions,
+        functions: [],
+        loops: [],
+        recursion: {},
+        analysis_scope: "legacy_unknown",
+        analysis_complete: null,
+        analysis_status: "LEGACY_RECORD",
+        submission_id: detail.submission_id,
+        provenance: detail.provenance ?? null,
+      };
+
+      // Keep the detailed persisted analysis whenever it is available.
+      // Older records without that envelope use the explicit legacy result.
+      const restoredResult: AnalyzeResponse = {
+        ...legacyResult,
+        ...(persistedAnalysis ?? {}),
+        success: true,
+        submission_id: detail.submission_id,
+        provenance: detail.provenance ?? (
+          persistedAnalysis?.provenance as AnalyzeResponse["provenance"]
+        ) ?? null,
+      } as AnalyzeResponse;
+
+      if (comparisonSupported) {
+        restoredResult.time_complexity =
+          typeof headline.time_complexity === "string"
+            ? headline.time_complexity
+            : restoredResult.time_complexity;
+
+        restoredResult.tight_bound =
+          typeof headline.tight_bound === "string"
+            ? headline.tight_bound
+            : restoredResult.tight_bound;
+
+        restoredResult.space_complexity =
+          typeof headline.space_complexity === "string"
+            ? headline.space_complexity
+            : restoredResult.space_complexity;
+
+        if (
+          headline.confidence === "HIGH" ||
+          headline.confidence === "MEDIUM" ||
+          headline.confidence === "LOW" ||
+          headline.confidence === "UNSUPPORTED"
+        ) {
+          restoredResult.confidence = headline.confidence;
+        }
+
+        if (
+          headline.analysis_status === "COMPLETE" ||
+          headline.analysis_status === "PARTIAL" ||
+          headline.analysis_status === "UNSUPPORTED" ||
+          headline.analysis_status === "LEGACY_RECORD"
+        ) {
+          restoredResult.analysis_status = headline.analysis_status;
+        }
+
+        if (typeof headline.analysis_complete === "boolean" ||
+            headline.analysis_complete === null) {
+          restoredResult.analysis_complete = headline.analysis_complete;
+        }
+
+        if (typeof headline.cost_model_complete === "boolean" ||
+            headline.cost_model_complete === null) {
+          restoredResult.cost_model_complete = headline.cost_model_complete;
+        }
+
+        if (isRecord(comparison.statistics)) {
+          restoredResult.statistics =
+            comparison.statistics as unknown as AnalyzeResponse["statistics"];
+        }
+
+        if (Array.isArray(comparison.detected_patterns)) {
+          restoredResult.detected_patterns =
+            comparison.detected_patterns as string[];
+        }
+
+        if (Array.isArray(comparison.unresolved_costs)) {
+          restoredResult.unresolved_costs =
+            comparison.unresolved_costs as AnalyzeResponse["unresolved_costs"];
+        }
+
+        if (Array.isArray(comparison.unresolved_calls)) {
+          restoredResult.unresolved_calls =
+            comparison.unresolved_calls as AnalyzeResponse["unresolved_calls"];
+        }
+
+        if (isRecord(comparison.space_breakdown)) {
+          restoredResult.space_breakdown =
+            comparison.space_breakdown as unknown as AnalyzeResponse["space_breakdown"];
+        }
+
+        if (isRecord(comparison.recurrence)) {
+          restoredResult.recurrence =
+            comparison.recurrence as unknown as AnalyzeResponse["recurrence"];
+        }
+
+        if (Array.isArray(comparison.scope_metrics)) {
+          restoredResult.scope_metrics =
+            comparison.scope_metrics as AnalyzeResponse["scope_metrics"];
+        }
+
+        if (isRecord(comparison.project_metrics)) {
+          restoredResult.project_metrics =
+            comparison.project_metrics as unknown as AnalyzeResponse["project_metrics"];
+        }
+      }
 
       const restoredIncludeSource = persisted?.source?.included === true;
       const restoredCode =
         restoredIncludeSource && typeof persisted?.source?.code === "string"
           ? persisted.source.code
           : detail.code;
-
-      setIncludeSource(restoredIncludeSource);
 
       const restoredFieldPresence = Array.isArray(persisted?.field_presence)
         ? persisted.field_presence
@@ -217,6 +327,7 @@ export default function Home() {
             ...(detail.provenance !== undefined ? ["provenance"] : []),
           ];
 
+      setIncludeSource(restoredIncludeSource);
       setCode(restoredCode);
       setAnalysisResult(restoredResult);
       setAnalysisSnapshot({
