@@ -586,10 +586,11 @@ def recurse(n, memo):
     assert res.analysis_status == "PARTIAL"
 
 
+# Cache-path fixtures below explicitly declare dictionary receivers (issue #86).
 def test_memoization_discarded_get_does_not_prove_memoization(analyzer, parser):
     """Issue #185: a discarded memo.get(n) must not prove that the cache reduces recursion."""
     code = """
-def fib(n, memo):
+def fib(n, memo: dict):
     if n <= 1:
         return n
     memo.get(n)
@@ -616,7 +617,7 @@ def fib(n, memo):
 def test_memoization_get_return_fast_path_is_proven(analyzer, parser):
     """Issue #185: memo.get(n) used by a return fast path proves memoization."""
     code = """
-def fib(n, memo):
+def fib(n, memo: dict):
     cached = memo.get(n)
     if cached is not None:
         return cached
@@ -677,7 +678,7 @@ def recurse(n, memo, scratch):
 def test_memoization_overwritten_cache_alias_is_partial(analyzer, parser):
     """Issue #185: reassigning a cache-read alias invalidates the alias proof."""
     code = """
-def fib(n, memo):
+def fib(n, memo: dict):
     cached = memo.get(n)
     cached = None
     if cached is not None:
@@ -715,7 +716,7 @@ def test_memoization_deleted_or_branch_rebound_cache_alias_is_partial(
 ):
     """Issue #185: deletion or branch-local rebinding invalidates a cache alias."""
     code = (
-        "def fib(n, memo):\n"
+        "def fib(n, memo: dict):\n"
         "    cached = memo.get(n)\n"
         + middle_lines
         + "    if cached is not None:\n"
@@ -736,7 +737,7 @@ def test_memoization_deleted_or_branch_rebound_cache_alias_is_partial(
 def test_memoization_cache_alias_rebound_on_alternate_branch_is_partial(analyzer, parser):
     """Issue #185: a later cache read in another branch cannot prove the alias."""
     code = """
-def fib(n, memo, flag):
+def fib(n, memo: dict, flag):
     cached = None
     if flag:
         cached = 0
@@ -762,7 +763,7 @@ def fib(n, memo, flag):
 def test_memoization_cache_alias_in_loop_body_is_not_proof_after_loop(analyzer, parser):
     """Issue #185: a cache read inside a loop does not prove an alias after it."""
     code = """
-def fib(n, memo):
+def fib(n, memo: dict):
     for _ in range(1):
         cached = memo.get(n)
     if cached is not None:
@@ -783,7 +784,7 @@ def fib(n, memo):
 def test_memoization_cache_alias_bound_on_every_branch_is_proven(analyzer, parser):
     """Issue #185: matching cache reads on all branches preserve alias evidence."""
     code = """
-def fib(n, memo, flag):
+def fib(n, memo: dict, flag):
     if flag:
         cached = memo.get(n)
     else:
@@ -808,7 +809,7 @@ def fib(n, memo, flag):
 def test_memoization_reassigned_alias_from_cache_read_is_proven(analyzer, parser):
     """Issue #185: a later cache read independently re-establishes the alias proof."""
     code = """
-def fib(n, memo):
+def fib(n, memo: dict):
     cached = None
     cached = memo.get(n)
     if cached is not None:
@@ -844,7 +845,7 @@ def test_memoization_alias_rebound_by_import_or_nested_definition_is_partial(
 ):
     """Issue #185: imports and nested definitions invalidate a cache-read alias."""
     code = (
-        "def fib(n, memo):\n"
+        "def fib(n, memo: dict):\n"
         "    cached = memo.get(n)\n"
         + middle_lines
         + "    if cached is not None:\n"
@@ -871,7 +872,7 @@ def test_memoization_alias_rebound_by_import_or_nested_definition_is_partial(
 def test_memoization_unrelated_import_keeps_cache_alias(analyzer, parser):
     """Issue #185: importing an unrelated name does not invalidate a cache alias."""
     code = """
-def fib(n, memo):
+def fib(n, memo: dict):
     cached = memo.get(n)
     import os
     if cached is not None:

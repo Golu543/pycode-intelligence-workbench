@@ -21,6 +21,10 @@ _SIMPLE_CONSTRUCTORS = {
 }
 
 
+_BUILTINS_MODULE = object()
+_BUILTINS_ATTR = object()
+
+
 class _Scope(ast.NodeVisitor):
     def __init__(self, node, parent, index):
         self.parent = parent
@@ -78,10 +82,21 @@ class _Scope(ast.NodeVisitor):
         for alias in node.names:
             if alias.name == "*":
                 self.star_import = True
+            elif alias.name == "builtins":
+                marker = (_BUILTINS_MODULE, node) if node in self.direct else None
+                self.bindings[alias.asname or "builtins"].append(marker)
             else:
                 self.bindings[alias.asname or alias.name.split(".")[0]].append(None)
 
-    visit_ImportFrom = visit_Import
+    def visit_ImportFrom(self, node):
+        for alias in node.names:
+            if alias.name == "*":
+                self.star_import = True
+            elif node.level == 0 and node.module == "builtins":
+                marker = (_BUILTINS_ATTR, node, alias.name) if node in self.direct else None
+                self.bindings[alias.asname or alias.name].append(marker)
+            else:
+                self.bindings[alias.asname or alias.name].append(None)
 
     def visit_ExceptHandler(self, node):
         if node.name:
@@ -111,10 +126,220 @@ class ExceptionTypes:
             if isinstance(node, (ast.Global, ast.Nonlocal))
             for name in node.names
         }
+        self.mutated_builtins = set()
+        self._collect_dynamic_writes(tree)
         _Scope(tree, None, self)
+
+    # Uses of a namespace dict that only read from it.
+    _DICT_READ_METHODS = frozenset({
+        "get", "keys", "values", "items", "copy",
+        "__getitem__", "__contains__", "__len__", "__iter__",
+    })
+    # Calls that only inspect or (via the setattr/delattr/vars handling below)
+    # are already accounted for when given the builtins module.
+    _BUILTINS_MODULE_CALLS = frozenset({"setattr", "delattr", "vars", "getattr", "hasattr"})
+
+    @staticmethod
+    def _dict_write(node, parents):
+        """Classify how a namespace-dict expression is used.
+
+        Returns None for a read-only use, the written key for a subscript
+        store/delete with a constant string key, and "*" for anything else
+        (mutating methods, augmented assignment, the dict escaping).
+        """
+        parent = parents.get(node)
+        if isinstance(parent, ast.Subscript) and parent.value is node:
+            if isinstance(parent.ctx, ast.Load):
+                return None
+            key = parent.slice
+            if isinstance(key, ast.Constant) and isinstance(key.value, str):
+                return key.value
+            return "*"
+        if (
+            isinstance(parent, ast.Attribute)
+            and parent.value is node
+            and parent.attr in ExceptionTypes._DICT_READ_METHODS
+        ):
+            return None
+        if isinstance(parent, ast.Compare) and node in parent.comparators and all(
+            isinstance(op, (ast.In, ast.NotIn)) for op in parent.ops
+        ):
+            return None
+        return "*"
+
+    def _collect_dynamic_writes(self, tree):
+        """Find rebinding that bypasses ordinary name/attribute assignment.
+
+        Writes through `globals()`, `vars()`, `locals()`, `exec`/`eval` or
+        `sys.modules` can rebind a module name such as `builtins` or a bare
+        exception name; they go to `externally_bound`. Writes to the builtins
+        module or its namespace dict go to `mutated_builtins`. Unknown keys
+        are recorded as "*", which leaves every affected name unresolved.
+        """
+        mutated = self.mutated_builtins
+        namespace = self.externally_bound
+        builtins_aliases = {"builtins"}
+        sys_aliases = {"sys"}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name == "builtins":
+                        builtins_aliases.add(alias.asname or "builtins")
+                    elif alias.name == "sys":
+                        sys_aliases.add(alias.asname or "sys")
+            elif (
+                isinstance(node, ast.ImportFrom)
+                and node.level == 0
+                and node.module == "sys"
+                and any(alias.name == "modules" for alias in node.names)
+            ):
+                namespace.add("*")
+                mutated.add("*")
+            elif (
+                isinstance(node, ast.ImportFrom)
+                and node.level == 0
+                and node.module == "builtins"
+                and any(alias.name == "__dict__" for alias in node.names)
+            ):
+                # The namespace dict is now reachable under another name.
+                mutated.add("*")
+
+        def is_builtins_dict(expr):
+            # `<builtins>.__dict__` or `vars(<builtins>)`
+            if isinstance(expr, ast.Attribute):
+                return (
+                    expr.attr == "__dict__"
+                    and isinstance(expr.value, ast.Name)
+                    and expr.value.id in builtins_aliases
+                )
+            return (
+                isinstance(expr, ast.Call)
+                and isinstance(expr.func, ast.Name)
+                and expr.func.id == "vars"
+                and len(expr.args) == 1
+                and not expr.keywords
+                and isinstance(expr.args[0], ast.Name)
+                and expr.args[0].id in builtins_aliases
+            )
+
+        parents = {}
+        for node in ast.walk(tree):
+            for child in ast.iter_child_nodes(node):
+                parents[child] = node
+
+        def is_namespace_dict(expr):
+            # `globals()`, `locals()` or `vars()` with no argument.
+            return (
+                isinstance(expr, ast.Call)
+                and isinstance(expr.func, ast.Name)
+                and expr.func.id in ("globals", "locals", "vars")
+                and not expr.args
+                and not expr.keywords
+            )
+
+        def is_builtins_module_use_accounted(node):
+            # `<builtins>.attr` or `setattr(<builtins>, ...)`-style calls.
+            parent = parents.get(node)
+            if isinstance(parent, ast.Attribute) and parent.value is node:
+                return True
+            return (
+                isinstance(parent, ast.Call)
+                and isinstance(parent.func, ast.Name)
+                and parent.func.id in ExceptionTypes._BUILTINS_MODULE_CALLS
+                and parent.args
+                and parent.args[0] is node
+            )
+
+        for node in ast.walk(tree):
+            if is_builtins_dict(node):
+                key = self._dict_write(node, parents)
+                if key is not None:
+                    mutated.add(key)
+            elif is_namespace_dict(node):
+                key = self._dict_write(node, parents)
+                if key is not None:
+                    namespace.add(key)
+            elif (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id in ("exec", "eval")
+            ):
+                namespace.add("*")
+                mutated.add("*")
+            elif (
+                isinstance(node, ast.Attribute)
+                and node.attr == "modules"
+                and isinstance(node.value, ast.Name)
+                and node.value.id in sys_aliases
+            ):
+                # `sys.modules[__name__]` reaches this module's namespace,
+                # `sys.modules["builtins"]` the builtins module.
+                namespace.add("*")
+                mutated.add("*")
+            elif isinstance(node, ast.Name) and node.id == "__builtins__":
+                mutated.add("*")
+            elif (
+                isinstance(node, ast.Name)
+                and isinstance(node.ctx, ast.Load)
+                and node.id in builtins_aliases
+                and not is_builtins_module_use_accounted(node)
+            ):
+                # The module object escapes (`b = builtins`, `f(builtins)`).
+                mutated.add("*")
+            elif (
+                isinstance(node, ast.Attribute)
+                and isinstance(node.ctx, (ast.Store, ast.Del))
+                and isinstance(node.value, ast.Name)
+                and node.value.id in builtins_aliases
+            ):
+                mutated.add(node.attr)
+            elif (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id in ("setattr", "delattr")
+                and node.args
+                and isinstance(node.args[0], ast.Name)
+                and node.args[0].id in builtins_aliases
+            ):
+                attr_arg = node.args[1] if len(node.args) > 1 else None
+                if isinstance(attr_arg, ast.Constant) and isinstance(attr_arg.value, str):
+                    mutated.add(attr_arg.value)
+                else:
+                    mutated.add("*")
+
+    def _resolve_builtin_class(self, name):
+        if "*" in self.mutated_builtins or name in self.mutated_builtins:
+            return None
+        cls = _BUILTINS.get(name)
+        if cls is None:
+            return None
+        return tuple(base for base in cls.__mro__ if issubclass(base, BaseException)), cls.__name__ in _SIMPLE_CONSTRUCTORS
 
     def resolve(self, expression, scope, lineno):
         """Return (ancestor identities, simple constructor) or None."""
+        if "*" in self.externally_bound:
+            return None
+        if isinstance(expression, ast.Attribute) and isinstance(expression.value, ast.Name):
+            mod_name = expression.value.id
+            if mod_name in self.externally_bound:
+                return None
+            verified = False
+            curr = scope
+            while curr is not None:
+                if curr.star_import:
+                    return None
+                if mod_name in curr.bindings:
+                    bindings = curr.bindings[mod_name]
+                    if len(bindings) == 1 and isinstance(bindings[0], tuple) and bindings[0][0] is _BUILTINS_MODULE:
+                        imp_node = bindings[0][1]
+                        if imp_node.lineno < lineno:
+                            verified = True
+                    break
+                curr = curr.parent
+            if not verified:
+                return None
+            return self._resolve_builtin_class(expression.attr)
+
         if not isinstance(expression, ast.Name) or expression.id in self.externally_bound:
             return None
         name = expression.id
@@ -125,7 +350,15 @@ class ExceptionTypes:
                 bindings = scope.bindings[name]
                 if len(bindings) != 1 or bindings[0] is None:
                     return None
-                node = bindings[0]
+                binding = bindings[0]
+                if isinstance(binding, tuple):
+                    if binding[0] is _BUILTINS_ATTR:
+                        _, imp_node, attr_name = binding
+                        if imp_node.lineno >= lineno:
+                            return None
+                        return self._resolve_builtin_class(attr_name)
+                    return None
+                node = binding
                 if node.lineno >= lineno or node.decorator_list or node.keywords or len(node.bases) != 1:
                     return None
                 base = self.resolve(node.bases[0], scope, node.lineno)
@@ -139,7 +372,4 @@ class ExceptionTypes:
                 return (node, *base[0]), base[1]
             scope = scope.parent
 
-        cls = _BUILTINS.get(name)
-        if cls is None:
-            return None
-        return tuple(base for base in cls.__mro__ if issubclass(base, BaseException)), cls.__name__ in _SIMPLE_CONSTRUCTORS
+        return self._resolve_builtin_class(name)

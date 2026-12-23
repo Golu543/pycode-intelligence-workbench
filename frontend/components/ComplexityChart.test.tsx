@@ -109,3 +109,31 @@ it("shows an empty table state while keeping the axis headers and disclaimer", (
   expect(within(region).getByRole("columnheader", { name: "O(1) (active)" })).toBeTruthy();
   expect(screen.getByText("Model only.")).toBeTruthy();
 });
+
+it("does not highlight a curve when the complexity is unavailable", () => {
+  render(
+    <ComplexityChart
+      graphData={{
+        active_complexity: "UNAVAILABLE",
+        growth_points: graphData.growth_points,
+        disclaimer: "Theoretical model only.",
+      }}
+    />
+  );
+
+  expect(screen.getByText("Unavailable")).toBeTruthy();
+  expect(screen.getByRole("status").textContent).toContain("none is highlighted");
+
+  fireEvent.click(screen.getByRole("button", { name: "Data table" }));
+
+  const region = screen.getByRole("region", {
+    name: "Theoretical growth comparison data table",
+  });
+
+  expect(
+    within(region).queryByRole("columnheader", { name: /active/ })
+  ).toBeNull();
+  expect(
+    within(region).getByText(/No supported active curve is available/)
+  ).toBeTruthy();
+});

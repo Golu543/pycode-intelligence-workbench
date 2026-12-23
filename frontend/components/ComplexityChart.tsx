@@ -74,6 +74,11 @@ export const ComplexityChart: React.FC<ComplexityChartProps> = ({ graphData }) =
     },
   };
 
+  const hasActiveCurve = Object.prototype.hasOwnProperty.call(
+    curveConfigs,
+    active
+  );
+
   const seriesKeys = Object.keys(curveConfigs);
   const points = Array.isArray(graphData.growth_points) ? graphData.growth_points : [];
   const totalCells = points.length * seriesKeys.length;
@@ -85,7 +90,11 @@ export const ComplexityChart: React.FC<ComplexityChartProps> = ({ graphData }) =
   const omittedCells = totalCells - finiteCells;
   const tableSummary = `Showing ${points.length} input ${
     points.length === 1 ? "size" : "sizes"
-  } for active series ${active}. Axis labels: Input Size (n) and Normalized Operations. ${
+  } ${
+    hasActiveCurve
+      ? `for active series ${active}`
+      : "for comparison only. No supported active curve is available"
+  }. Axis labels: Input Size (n) and Normalized Operations. ${
     omittedCells > 0
       ? `${omittedCells} missing or non-finite ${
           omittedCells === 1 ? "observation is" : "observations are"
@@ -115,11 +124,17 @@ export const ComplexityChart: React.FC<ComplexityChartProps> = ({ graphData }) =
           />
           <span className="text-zinc-400">Class:</span>
           <span className="font-mono font-bold px-2 py-0.5 rounded bg-zinc-800 text-emerald-400 border border-zinc-700">
-            {active}
+            {hasActiveCurve ? active : "Unavailable"}
           </span>
         </div>
       </div>
 
+      {!hasActiveCurve && (
+        <p role="status" className="mb-2 text-xs text-amber-300">
+          No chart curve represents this complexity accurately. The comparison
+          curves are shown for reference only; none is highlighted.
+        </p>
+      )}
       {view === "chart" ? (
         <>
           {/* Recharts Container */}

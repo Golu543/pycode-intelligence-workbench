@@ -191,10 +191,10 @@ def _builtin_call_classification(
     method_name = getattr(call.func, "attr", None) if isinstance(call, ast.Call) else None
 
     if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute):
-        receiver = composer._resolve_length_receiver(site.caller_id, call.func.value)
-        if receiver.kind == "builtin":
-            target = f"{receiver.detail}.{method_name}"
-            receiver_evidence.append(f"Receiver {receiver.detail} from {receiver.basis}.")
+        receiver = site.container_receiver
+        if receiver is not None:
+            target = f"{receiver.kind}.{method_name}"
+            receiver_evidence.append(f"Receiver {receiver.kind} from {receiver.basis}.")
             if not receiver.assumed:
                 return "proven_builtin", target, receiver_evidence, assumptions
             assumptions.append(
@@ -270,7 +270,12 @@ def _call_composition(
             "unknown",
             "unsupported",
         ):
-            scaled = ComplexityClass.multiply(loop_multiplier_class, call_cost)
+            if (site.delegation is not None and loop_multiplier_class.category == "linear"
+                    and call_cost.category == "linear"
+                    and any(arg.get("category") == "INDEPENDENT_INPUT_SIZE" for arg in site.arg_classifications)):
+                scaled = ComplexityClass.multi_variable("n*m")
+            else:
+                scaled = ComplexityClass.multiply(loop_multiplier_class, call_cost)
             return (
                 f"Enclosed in loop depth {depth} (multiplier {multiplier}); scaled "
                 f"contribution {scaled.big_o}; aggregate {cost.time_complexity.big_o}."
@@ -319,6 +324,12 @@ def _call_evidence(
             limitations.append(
                 f"Resolved callee cost is {call_cost.big_o}; contribution is not proven."
             )
+    elif site.delegation is not None and site.delegation.kind in ("constant", "linear"):
+        source_kind = "proven_builtin" if site.delegation.kind == "constant" else "inferred"
+        target = "yield_from"
+        receiver_evidence = _clip_list([description])
+        if site.delegation.kind == "linear":
+            assumptions = ["The range bound is a valid integer input size; delegated iteration is measured up to exhaustion."]
     elif site.is_builtin:
         source_kind, target, receiver_evidence, assumptions = _builtin_call_classification(
             composer, site, description
@@ -365,7 +376,7 @@ def _call_evidence(
         scope_id=cost.func_id,
         scope_name=cost.name,
         operation=site.callee_name,
-        operation_kind="call",
+        operation_kind="builtin_operation" if site.delegation is not None and site.call_node is None else "call",
         source_kind=source_kind,
         line=site.lineno,
         column=site.col_offset + 1 if site.col_offset is not None else None,
@@ -464,7 +475,7 @@ def _operation_evidence(
         )
     else:
         assumptions.append(
-            "Membership cost is inferred from local container type evidence or a name heuristic."
+            "Membership cost is inferred from local container type or binding evidence (literals, constructors, assignments, aliases and parameter annotations)."
         )
     multiplier = _class_to_multiplier(
         _loop_context_for_line(cost, op.get("line"), depth)

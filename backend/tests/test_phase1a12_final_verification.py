@@ -21,26 +21,25 @@ def parse_and_analyze(code: str) -> AnalyzeResponse:
 # ==============================================================================
 def test_1_list_pop_at_end_vs_pop_zero():
     code_pop_end = """
-def pop_end(arr):
+def pop_end(arr: list):
     for i in range(len(arr)):
         arr.pop()
 """
     res1 = parse_and_analyze(code_pop_end)
-    # range(len(arr)) still bounds the loop; len() on an unannotated parameter
-    # leaves the total unresolved, so compare the known bound (issue #125).
+    # A list annotation establishes both len() and list.pop() semantics.
     assert res1.known_time_complexity == "O(n)"
-    assert res1.time_complexity.startswith("Unknown")
-    assert res1.analysis_status == "PARTIAL"
+    assert res1.time_complexity == res1.known_time_complexity
+    assert res1.analysis_status == "COMPLETE"
 
     code_pop_zero = """
-def pop_zero(arr):
+def pop_zero(arr: list):
     for i in range(len(arr)):
         arr.pop(0)
 """
     res2 = parse_and_analyze(code_pop_zero)
     assert res2.known_time_complexity == "O(n²)"
-    assert res2.time_complexity.startswith("Unknown")
-    assert res2.analysis_status == "PARTIAL"
+    assert res2.time_complexity == res2.known_time_complexity
+    assert res2.analysis_status == "COMPLETE"
 
 
 # ==============================================================================
@@ -48,23 +47,23 @@ def pop_zero(arr):
 # ==============================================================================
 def test_2_index_dependent_pop_k():
     code_pop_k = """
-def pop_k(arr):
+def pop_k(arr: list):
     for i in range(len(arr)):
         arr.pop(1)
 """
     res1 = parse_and_analyze(code_pop_k)
-    # See test 1: the known bound carries the pop cost (issue #125).
+    # Index-dependent shifting on an established list.
     assert res1.known_time_complexity == "O(n²)"
-    assert res1.time_complexity.startswith("Unknown")
+    assert res1.time_complexity == res1.known_time_complexity
 
     code_pop_last = """
-def pop_last(arr):
+def pop_last(arr: list):
     for i in range(len(arr)):
         arr.pop(-1)
 """
     res2 = parse_and_analyze(code_pop_last)
     assert res2.known_time_complexity == "O(n)"
-    assert res2.time_complexity.startswith("Unknown")
+    assert res2.time_complexity == res2.known_time_complexity
 
 
 # ==============================================================================
@@ -72,7 +71,7 @@ def pop_last(arr):
 # ==============================================================================
 def test_3_append_known_list_vs_custom_object():
     code_list = """
-def append_list(arr, items):
+def append_list(arr: list, items):
     for x in items:
         arr.append(x)
 """
@@ -83,7 +82,7 @@ def append_list(arr, items):
     code_custom = """
 def append_custom(custom_obj, items):
     for x in items:
-        custom_obj.custom_append(x)
+        custom_obj.append(x)
 """
     res2 = parse_and_analyze(code_custom)
     assert res2.analysis_complete is False
@@ -233,7 +232,7 @@ class DataService:
             result.append(i)
         return result
 
-def query_all(n, service):
+def query_all(n, service: DataService):
     for i in range(n):
         x = service.items
 """

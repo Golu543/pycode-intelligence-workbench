@@ -213,3 +213,7 @@ class HistoryTrendsResponse(BaseModel):
         "Trends represent static-analysis metrics across saved runs. "
         "They do not represent runtime benchmark performance."
     )
+
+class ProjectUpdate(BaseModel):
+    name: Optional[str] = Field(default=None, min_length=1, max_length=255)
+    description: Optional[str] = None

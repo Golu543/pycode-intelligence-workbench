@@ -9,7 +9,7 @@ from sqlalchemy import text
 from app.core.body_size_limit import RequestBodySizeLimitMiddleware
 from app.core.config import settings
 from app.db.database import engine, Base
-from app.api.routes import analyze, history, health
+from app.api.routes import analyze, history, health, projects
 import logging
 
 logging.basicConfig(level=logging.INFO)
@@ -87,6 +87,7 @@ app.add_middleware(
 app.include_router(analyze.router, prefix=settings.API_V1_PREFIX)
 app.include_router(history.router, prefix=settings.API_V1_PREFIX)
 app.include_router(health.router, prefix=settings.API_V1_PREFIX)
+app.include_router(projects.router, prefix=settings.API_V1_PREFIX)
 
 
 @app.get("/", tags=["Root"])
