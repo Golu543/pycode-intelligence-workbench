@@ -152,6 +152,84 @@ describe("isAnalysisStale", () => {
   });
 });
 
+describe("Home analysis outcomes", () => {
+  beforeEach(() => {
+    mockedAnalyzeCode.mockReset();
+  });
+
+  afterEach(cleanup);
+
+  it.each(["COMPLETE", "PARTIAL"] as const)("keeps the dashboard for %s results", async (status) => {
+    mockedAnalyzeCode.mockResolvedValueOnce({
+      ...resultFor("O(n)"),
+      analysis_status: status,
+      analysis_complete: status === "COMPLETE",
+    });
+    render(<Home />);
+    await analyzeAndWait("O(n)");
+    expect(screen.queryByText("Unsupported analysis")).toBeNull();
+  });
+
+  it("replaces a previous result with diagnostics, not a final bound", async () => {
+    mockedAnalyzeCode.mockResolvedValueOnce(resultFor("O(n²)")).mockResolvedValueOnce({
+      ...resultFor("Unknown"),
+      success: false,
+      analysis_status: "UNSUPPORTED",
+      confidence: "UNSUPPORTED",
+      complexity_reasoning: "Cannot prove argument reduction.",
+      confidence_reasons: ["Mutual recursion"],
+      limitations: ["No closed form"],
+      known_time_complexity: "O(1)",
+      known_space_complexity: "O(n)",
+      unresolved_costs: [{ operation: "merge", line: 7, reason: "Unknown size" }],
+      unresolved_calls: [{ callee_name: "external", line_number: 9, reason: "Missing definition" }],
+    });
+    render(<Home />);
+    await analyzeAndWait("O(n²)");
+    fireEvent.click(screen.getByRole("button", { name: "Analyze Code" }));
+    const panel = await screen.findByRole("region", { name: "Unsupported analysis" });
+    for (const text of [
+      "UNSUPPORTED", "Cannot prove argument reduction.", "Mutual recursion", "No closed form",
+      "O(1)", "O(n)", "merge", "Unknown size", "external", "Missing definition",
+    ]) {
+      expect(panel.textContent).toContain(text);
+    }
+    expect(screen.queryByTestId("analysis-dashboard")).toBeNull();
+    expect(screen.getByText("Export Report").hasAttribute("disabled")).toBe(true);
+    expect(screen.queryByText(/Parsing Notice/)).toBeNull();
+  });
+
+  it("handles missing optional diagnostics and clears them on a transport failure", async () => {
+    mockedAnalyzeCode.mockResolvedValueOnce({
+      ...resultFor("Unknown"),
+      success: false,
+      analysis_status: "UNSUPPORTED",
+      confidence: "UNSUPPORTED",
+    }).mockRejectedValueOnce(new Error("Network unavailable"));
+    render(<Home />);
+    fireEvent.click(screen.getByRole("button", { name: "Analyze Code" }));
+    await screen.findByText("Unsupported analysis");
+    expect(screen.queryByText("Unresolved calls")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Analyze Code" }));
+    await screen.findByText("Network unavailable");
+    expect(screen.queryByText("Unsupported analysis")).toBeNull();
+    expect(screen.queryByText(/Parsing Notice/)).toBeNull();
+  });
+
+  it("keeps invalid Python in the syntax alert", async () => {
+    mockedAnalyzeCode.mockResolvedValueOnce({
+      ...resultFor("Unknown"),
+      success: false,
+      error: { line: 1, column: 12, message: "invalid syntax", snippet: "def broken(:" },
+    });
+    render(<Home />);
+    fireEvent.click(screen.getByRole("button", { name: "Analyze Code" }));
+    await screen.findByText(/Syntax Error on Line 1, Column 12: invalid syntax/);
+    expect(screen.queryByText("Unsupported analysis")).toBeNull();
+    expect(screen.queryByTestId("analysis-dashboard")).toBeNull();
+  });
+});
+
 describe("Home stale analysis results", () => {
   beforeEach(() => {
     mockedHealth.mockResolvedValue({

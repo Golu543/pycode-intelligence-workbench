@@ -171,6 +171,26 @@ def search_all(arr, queries):
     assert fa["search_all"]["analysis_status"] == "PARTIAL"
 
 
+def test_mutual_recursion_without_argument_reduction_is_unsupported():
+    code = """
+def first(n):
+    if n <= 0:
+        return 0
+    return second(n)
+
+def second(n):
+    if n <= 0:
+        return 0
+    return first(n)
+"""
+    res = parse_and_analyze(code)
+    assert res.analysis_status == "UNSUPPORTED"
+    assert res.success is False
+    assert res.error is None
+    assert res.complexity_reasoning
+    assert res.limitations
+
+
 def test_a10_unsupported_mutual_recursion_unresolved_argument():
     code = """
 def f(n):

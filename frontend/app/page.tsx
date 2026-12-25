@@ -2,6 +2,7 @@
 
 import React, { useState, useEffect } from "react";
 import { CodeEditor } from "@/components/CodeEditor";
+import { UnsupportedAnalysis } from "@/components/UnsupportedAnalysis";
 import { ComplexityOverview } from "@/components/ComplexityOverview";
 import { StatisticsGrid } from "@/components/StatisticsGrid";
 import { MetricsOverview } from "@/components/metrics/MetricsOverview";
@@ -143,6 +144,8 @@ export default function Home() {
       }
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : "Failed to connect to Python static analysis service.";
+      setAnalysisResult(null);
+      setAnalysisSnapshot(null);
       setErrorMessage(msg);
     } finally {
       setIsLoading(false);
@@ -345,6 +348,8 @@ export default function Home() {
     }
   };
 
+  const unsupported = analysisResult?.analysis_status === "UNSUPPORTED";
+
   return (
     <div className="min-h-screen bg-[#09090b] text-zinc-100 flex flex-col font-sans selection:bg-emerald-500/20 selection:text-emerald-300">
       {/* Top Navigation */}
@@ -352,7 +357,7 @@ export default function Home() {
         backendStatus={backendHealth}
         onOpenHistory={() => setIsHistoryOpen(true)}
         onOpenReport={() => setIsReportOpen(true)}
-        hasResult={!!analysisResult && analysisResult.success}
+        hasResult={!!analysisResult && analysisResult.success && !unsupported}
       />
 
       {/* Main Workspace */}
@@ -407,13 +412,13 @@ export default function Home() {
 
         {/* Right Column: Visual Complexity Dashboard */}
         <section className="lg:col-span-7 flex flex-col space-y-5">
-          {/* Syntax Error Alert */}
+          {/* Request or syntax error */}
           {errorMessage && (
             <div className="p-4 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-300 text-xs flex items-start gap-3 shadow-lg">
               <AlertTriangle className="w-5 h-5 text-rose-400 shrink-0 mt-0.5" />
               <div className="space-y-1">
                 <div className="font-semibold text-rose-200">
-                  Static Analysis Parsing Notice
+                  {analysisResult?.error ? "Static Analysis Parsing Notice" : "Request failed"}
                 </div>
                 <p className="font-mono">{errorMessage}</p>
                 {analysisResult?.error?.snippet && (
@@ -477,7 +482,11 @@ export default function Home() {
           )}
 
           {/* Active Analysis Dashboard */}
-          {!isLoading && analysisResult && analysisResult.success && (
+          {!isLoading && unsupported && !analysisResult.error && (
+            <UnsupportedAnalysis result={analysisResult} />
+          )}
+
+          {!isLoading && analysisResult && analysisResult.success && !unsupported && (
             <div
               data-testid="analysis-dashboard"
               data-stale={isResultStale ? "true" : undefined}
